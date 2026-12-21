@@ -20,8 +20,9 @@ type Entry struct {
 	Tool     string          `json:"tool"`
 	Reason   string          `json:"reason,omitempty"`
 	Commands json.RawMessage `json:"commands,omitempty"`
-	// Outcome is one of: attempt, applied, unchanged, sent (no checksum to tell),
-	// refused, failed, saved, not-saved.
+	// Outcome is one of: attempt, applied, unchanged, sent (no checksum to tell,
+	// or no state read back), refused, failed, saved, not-saved, and for
+	// enable_fail_safe on (with nothing to save) or not-on.
 	Outcome string `json:"outcome"`
 	Error   string `json:"error,omitempty"`
 	Before  string `json:"checksum_before,omitempty"`
