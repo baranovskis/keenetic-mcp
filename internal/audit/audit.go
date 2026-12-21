@@ -5,6 +5,7 @@ package audit
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,8 @@ type Entry struct {
 	Error   string `json:"error,omitempty"`
 	Before  string `json:"checksum_before,omitempty"`
 	After   string `json:"checksum_after,omitempty"`
+	// Backup is where the saved configuration was copied before a save.
+	Backup string `json:"backup,omitempty"`
 }
 
 // Log appends entries to a file.
@@ -52,7 +55,7 @@ func (l *Log) Append(e Entry) error {
 	if err != nil {
 		return fmt.Errorf("cannot write the audit log %s: %w", l.Path, err)
 	}
-	defer f.Close()
 	_, err = f.Write(append(line, '\n'))
-	return err
+	// A failed close can lose the line just written, so it fails the append too.
+	return errors.Join(err, f.Close())
 }

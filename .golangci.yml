@@ -1,0 +1,159 @@
+# golangci-lint v2 configuration for keenetic-mcp.
+# The security linters here are load-bearing, not stylistic: this server holds
+# administrator access to a router, so they are CI gates like the tests.
+version: "2"
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    - bodyclose # every HTTP response body is closed (the router client)
+    - contextcheck # non-inherited contexts are a cancellation/leak bug
+    - depguard # unsafe and os/exec stay in the packages that need them (see settings)
+    - errorlint # %w wrapping and errors.Is/As correctness (errors fail closed)
+    - forbidigo # bans math/rand (see settings)
+    - gosec # security static analysis, in audit mode (see settings)
+    - nilerr # never `return nil` after a non-nil error in a security check
+    - nilnesserr # returning a different, nil error after checking one
+    - reassign # no reassigning another package's variables, io.EOF included
+    # Correctness: each of these catches a class of real bug, not a matter of taste.
+    - durationcheck # duration * duration is almost always a unit error
+    - exhaustive # a new enum value must be handled, not silently fall through
+    - fatcontext # contexts nested in a loop grow without bound
+    - forcetypeassert # an unchecked assertion is a panic on hostile input
+    - gocheckcompilerdirectives # a mistyped //go: directive is silently ignored
+    - gocritic # diagnostic and performance checks (see settings)
+    - makezero # append to a slice made with non-zero length keeps the zeros
+    - noctx # every blocking call is cancellable
+    - recvcheck # mixed value/pointer receivers copy state by accident
+    - wastedassign # an assignment nothing reads hides a logic slip
+    # Hygiene: one obvious way to write a thing, and stale suppressions surface.
+    - asciicheck
+    - bidichk # trojan-source unicode in identifiers and literals
+    - canonicalheader
+    - containedctx # a context belongs on the call, not in a struct
+    - copyloopvar
+    - dupword
+    - errname
+    - exptostd
+    - gomoddirectives # no replace or retract directives slip into go.mod
+    - intrange
+    - mirror
+    - misspell
+    - modernize # the language and stdlib forms this toolchain supports
+    - nakedret
+    - nolintlint # every suppression names its linter and says why
+    - perfsprint
+    - revive # godoc on exported identifiers, no builtin shadowing
+    - thelper
+    - tparallel
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - usetesting
+
+  settings:
+    depguard:
+      rules:
+        # unsafe is for the system calls that need a raw pointer: the credential
+        # store and terminal echo. Anywhere else it is a memory-safety hole.
+        unsafe:
+          files:
+            - $all
+            - "!**/internal/secret/**"
+            - "!**/internal/prompt/**"
+          deny:
+            - pkg: unsafe
+              desc: only internal/secret and internal/prompt may use unsafe
+        # Running programs is for the credential stores' command-line tools
+        # (macOS security, Linux secret-tool) alone.
+        exec:
+          files:
+            - $all
+            - "!**/internal/secret/**"
+          deny:
+            - pkg: os/exec
+              desc: only internal/secret may run programs
+    exhaustive:
+      # A default branch is an explicit decision about the remaining values.
+      default-signifies-exhaustive: true
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+      disabled-checks:
+        # Value receivers and range copies of small structs are a deliberate
+        # immutability choice here; rewriting them to pointers buys nothing.
+        - hugeParam
+        - rangeValCopy
+    govet:
+      enable-all: true
+      disable:
+        # Field order follows meaning, not padding; none of these structs is
+        # allocated in bulk.
+        - fieldalignment
+        # Shadowing err in a nested scope is idiomatic Go and reads clearly.
+        - shadow
+    gosec:
+      config:
+        global:
+          # Audit mode adds the checks that need a human look, unsafe (G103)
+          # among them. Each finding is fixed or carries a #nosec with its reason.
+          audit: true
+      excludes:
+        - G104 # errcheck already covers unchecked errors; avoid double-reporting
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    forbidigo:
+      # Resolve identifiers to their fully-qualified package path so we ban
+      # math/rand without catching crypto/rand.
+      analyze-types: true
+      forbid:
+        - pattern: 'rand\.'
+          pkg: '^math/rand(/v2)?$'
+          msg: >-
+            math/rand is banned: login nonces and anything else security-relevant
+            use crypto/rand.
+    errcheck:
+      # Every dropped error is a decision someone must be able to read: a blank
+      # assignment needs a suppression that says why, and an unchecked type
+      # assertion is a panic waiting for an input nobody expected.
+      check-blank: true
+      check-type-assertions: true
+      exclude-functions:
+        # Closing something only read cannot lose data; the read already
+        # reported whatever went wrong.
+        - (io.ReadCloser).Close
+        # hash.Hash documents that Write never returns an error.
+        - (hash.Hash).Write
+
+  exclusions:
+    generated: lax
+    rules:
+      # Test code writes fixture files and drops Close returns; none of that is
+      # the server's attack surface. staticcheck, errorlint, govet and the rest
+      # stay on for tests; only gosec and errcheck are relaxed.
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+      # The fake router the tests log in to. No binary imports it, and an
+      # error it drops ends a test, not a run.
+      - path: internal/routertest/
+        linters:
+          - errcheck
+
+issues:
+  # Report every finding, not the first few of each kind.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/baranovskis/keenetic-mcp

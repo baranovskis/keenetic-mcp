@@ -81,7 +81,7 @@ func read() (file, error) {
 	if err != nil {
 		return f, err
 	}
-	data, err := os.ReadFile(p)
+	data, err := os.ReadFile(p) // #nosec G304 -- p is this program's own config file, under Dir()
 	if errors.Is(err, fs.ErrNotExist) {
 		return f, nil
 	}
@@ -91,7 +91,7 @@ func read() (file, error) {
 	if err := json.Unmarshal(data, &f); err != nil {
 		// Refused rather than overwritten: a broken file may still hold
 		// profiles worth recovering by hand.
-		return f, fmt.Errorf("%s is not valid JSON (%v); fix or delete it", p, err)
+		return f, fmt.Errorf("%s is not valid JSON (%w); fix or delete it", p, err)
 	}
 	if f.Profiles == nil {
 		f.Profiles = map[string]Profile{}
@@ -171,13 +171,14 @@ func write(f file) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(data, '\n')); err != nil {
-		tmp.Close()
-		return err
+	_, err = tmp.Write(append(data, '\n'))
+	err = errors.Join(err, tmp.Close())
+	if err == nil {
+		err = os.Rename(tmp.Name(), p)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	if err != nil {
+		// Leave no half-written file behind.
+		return errors.Join(err, os.Remove(tmp.Name()))
 	}
-	return os.Rename(tmp.Name(), p)
+	return nil
 }

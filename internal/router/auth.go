@@ -3,7 +3,7 @@ package router
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- ndw2, the router's older login, is defined with MD5; see ndw2Key
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha3"
@@ -34,7 +34,7 @@ func ndw4Endpoint(wwwAuthenticate string) (string, bool) {
 	if offer == nil {
 		return "", false
 	}
-	if m := ndw4Path.FindStringSubmatch(offer[1]); m != nil && safeEndpoint.MatchString(m[1]) {
+	if m := ndw4Path.FindStringSubmatch(offer[1]); len(m) == 2 && safeEndpoint.MatchString(m[1]) {
 		return m[1], true
 	}
 	return "/auth", true
@@ -45,23 +45,26 @@ func ndw4Endpoint(wwwAuthenticate string) (string, bool) {
 // hex. The weakness is the router's, not ours: MD5 here makes a captured
 // exchange crackable offline, which is why plain HTTP is kept to the LAN.
 func ndw2Key(login, realm, password, challenge string) string {
-	inner := md5.Sum([]byte(login + ":" + realm + ":" + password))
+	inner := md5.Sum([]byte(login + ":" + realm + ":" + password)) // #nosec G401 -- the router defines ndw2 with MD5; ndw4 is used whenever offered
 	outer := sha256.Sum256([]byte(challenge + hex.EncodeToString(inner[:])))
 	return hex.EncodeToString(outer[:])
 }
 
 func (c *Client) loginNDW2(ctx context.Context, header http.Header) error {
-	realm, challenge := header.Get("X-NDM-Realm"), header.Get("X-NDM-Challenge")
+	realm, challenge := header.Get("X-Ndm-Realm"), header.Get("X-Ndm-Challenge")
 	if realm == "" || challenge == "" {
 		// Over KeenDNS the headers are missing; hashing empty strings would
 		// only produce an opaque refusal.
 		return fmt.Errorf("the router at %s sent no login challenge; remote access over KeenDNS "+
 			"uses another login this server does not support", c.Address())
 	}
-	body, _ := json.Marshal(map[string]string{
+	body, err := json.Marshal(map[string]string{
 		"login":    c.login,
 		"password": ndw2Key(c.login, realm, c.password, challenge),
 	})
+	if err != nil {
+		return err
+	}
 	res, err := c.send(ctx, http.MethodPost, "/auth", body)
 	if err != nil {
 		return err
@@ -123,15 +126,16 @@ func (c *Client) refusedNDW4(why string) error {
 // documented in Eralde/rci-tools, docs/AUTH.md.
 func (c *Client) loginNDW4(ctx context.Context, endpoint string) error {
 	nonceBytes := make([]byte, 16)
-	_, _ = rand.Read(nonceBytes)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return err
+	}
 	clientNonce := base64.StdEncoding.EncodeToString(nonceBytes)
 
 	challenge, err := c.ndw4Phase(ctx, endpoint, map[string]string{"login": c.login, "nonce": clientNonce})
 	if err != nil {
 		return err
 	}
-	salt64, _ := challenge["salt"].(string)
-	nonce, _ := challenge["nonce"].(string)
+	salt64, nonce := text(challenge["salt"]), text(challenge["nonce"])
 	// Kept exactly as received: the router signs these strings, not numbers.
 	iterText, iterOK := rawText(challenge["iter"])
 	memText, memOK := rawText(challenge["memcost"])
@@ -155,7 +159,7 @@ func (c *Client) loginNDW4(ctx context.Context, endpoint string) error {
 	if err != nil {
 		return err
 	}
-	signature64, _ := answer["signature"].(string)
+	signature64 := text(answer["signature"])
 	signature, err := base64.StdEncoding.DecodeString(signature64)
 	if err != nil || !hmac.Equal(signature, mac(keys.server, authMessage)) {
 		// A router that knows this password would have signed with it. Stop
@@ -163,10 +167,13 @@ func (c *Client) loginNDW4(ctx context.Context, endpoint string) error {
 		return c.refusedNDW4("the router did not prove it knows this password, so the password is probably wrong")
 	}
 
-	body, _ := json.Marshal(map[string]string{
+	body, err := json.Marshal(map[string]string{
 		"login": c.login, "nonce": nonce,
 		"signature-proof": keys.proof(authMessage + ";signature4=" + signature64),
 	})
+	if err != nil {
+		return err
+	}
 	done, err := c.send(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return err
@@ -180,12 +187,15 @@ func (c *Client) loginNDW4(ctx context.Context, endpoint string) error {
 // ndw4Phase posts one step. The router answers the first two steps with a
 // non-200 status, which is expected; the reply is in a base64 JSON header.
 func (c *Client) ndw4Phase(ctx context.Context, endpoint string, fields map[string]string) (map[string]any, error) {
-	body, _ := json.Marshal(fields)
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
 	res, err := c.send(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
-	data := res.header.Get("X-NDM-Data")
+	data := res.header.Get("X-Ndm-Data")
 	if data == "" {
 		return nil, c.refusedNDW4(fmt.Sprintf("no reply data (HTTP %d)", res.status))
 	}
@@ -208,6 +218,15 @@ func (c *Client) ndw4Phase(ctx context.Context, endpoint string, fields map[stri
 		}
 	}
 	return reply, nil
+}
+
+// text is v when it is a string. Anything else becomes "", which the checks
+// after it refuse.
+func text(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }
 
 func rawText(v any) (string, bool) {

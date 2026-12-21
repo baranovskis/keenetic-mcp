@@ -11,7 +11,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/baranovskis/keenetic-mcp/internal/audit"
+	"github.com/baranovskis/keenetic-mcp/internal/backup"
 	"github.com/baranovskis/keenetic-mcp/internal/config"
 	"github.com/baranovskis/keenetic-mcp/internal/mcp"
 	"github.com/baranovskis/keenetic-mcp/internal/prompt"
@@ -46,12 +46,14 @@ func main() {
 		err = setup(args)
 	case "forget":
 		err = forget(args)
+	case "backup":
+		err = backupNow(args)
 	case "version":
 		fmt.Println(versionString())
 	case "help", "-h", "--help":
-		usage(os.Stdout)
+		fmt.Print(usage)
 	default:
-		usage(os.Stderr)
+		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -62,19 +64,18 @@ func main() {
 	}
 }
 
-func usage(w io.Writer) {
-	fmt.Fprint(w, `keenetic-mcp: an MCP server for a Keenetic router
+const usage = `keenetic-mcp: an MCP server for a Keenetic router
 
   keenetic-mcp setup  [--profile NAME] [--host ADDR] [--login NAME] [--password-stdin]
   keenetic-mcp serve  [--profile NAME] [--read-only] [--max-bytes N]
+  keenetic-mcp backup [--profile NAME]
   keenetic-mcp forget [--profile NAME]
   keenetic-mcp version
 
 serve is the default. The password is kept in the system credential store;
 KEENETIC_PASSWORD overrides it, KEENETIC_HOST and KEENETIC_LOGIN override the
 profile, KEENETIC_PROFILE names it.
-`)
-}
+`
 
 func versionString() string {
 	v := version
@@ -113,6 +114,10 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	backups, err := backupStore(dir)
+	if err != nil {
+		return err
+	}
 	logger := log.New(os.Stderr, "keenetic-mcp: ", log.LstdFlags)
 	deps := tools.Deps{
 		Client:   lazyClient(*profile),
@@ -120,6 +125,7 @@ func serve(args []string) error {
 		ReadOnly: *readOnly,
 		MaxBytes: *maxBytes,
 		Audit:    &audit.Log{Path: filepath.Join(dir, "audit.log")},
+		Backups:  backups,
 	}
 	server := &mcp.Server{
 		Name:         "keenetic-mcp",
@@ -191,7 +197,7 @@ func newClient(profile string) (*router.Client, error) {
 	if cfg.Password == "" {
 		store, err := secret.System()
 		if err != nil {
-			return nil, fmt.Errorf("%v. Set KEENETIC_PASSWORD in the MCP client's configuration instead", err)
+			return nil, fmt.Errorf("%w. Set KEENETIC_PASSWORD in the MCP client's configuration instead", err)
 		}
 		account := config.Account(profile, config.Profile{Host: cfg.Host, Login: cfg.Login})
 		cfg.Password, err = store.Get(account)
@@ -201,7 +207,7 @@ func newClient(profile string) (*router.Client, error) {
 		if err != nil {
 			// A locked keyring or a refused read: say so, rather than send
 			// the user to a setup that would not help.
-			return nil, fmt.Errorf("%v. Unlock %s and try again, or set KEENETIC_PASSWORD in the MCP client's configuration", err, store.Name())
+			return nil, fmt.Errorf("%w. Unlock %s and try again, or set KEENETIC_PASSWORD in the MCP client's configuration", err, store.Name())
 		}
 	}
 	return router.New(cfg)
@@ -301,17 +307,23 @@ func setup(args []string) error {
 	if err := store.Set(account, password); err != nil {
 		return err
 	}
-	if back, err := store.Get(account); err != nil || back != password {
-		_ = store.Delete(account)
-		return fmt.Errorf("%s did not give the password back as stored (%v); nothing was saved", store.Name(), err)
+	back, err := store.Get(account)
+	if err == nil && back != password {
+		err = errors.New("it returned something else")
+	}
+	if err != nil {
+		return unstore(store, account, fmt.Errorf("%s did not give the password back as stored (%w); nothing was saved", store.Name(), err))
 	}
 	if err := config.Save(*profile, p); err != nil {
-		_ = store.Delete(account)
-		return err
+		return unstore(store, account, err)
 	}
 	if old.Host != "" {
 		if prev := config.Account(*profile, old); prev != account {
-			_ = store.Delete(prev)
+			if err := store.Delete(prev); err != nil {
+				// The new profile works; the old entry is only clutter.
+				fmt.Fprintf(os.Stderr, "Note: the old password for %s is still in %s (%v); remove it there if you like.\n",
+					prev, store.Name(), err)
+			}
 		}
 	}
 	fmt.Fprintf(os.Stderr, "Saved profile %q; the password is in %s.\n", *profile, store.Name())
@@ -330,6 +342,62 @@ func setup(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "\nTo use it in Claude Code:\n\n  claude mcp add --scope user keenetic -- %q serve%s\n\n"+
 		"Add --read-only after serve for a server that cannot change anything.\n", exe, extra)
+	return nil
+}
+
+// unstore takes back a password this setup stored, so a failed setup leaves
+// nothing behind. If even that fails, the user is told where the entry is.
+func unstore(store secret.Store, account string, cause error) error {
+	if err := store.Delete(account); err != nil {
+		return fmt.Errorf("%w. Removing the password from %s failed too (%w): delete the entry %q there by hand",
+			cause, store.Name(), err, account)
+	}
+	return cause
+}
+
+// backupStore keeps backups beside config.json, under an absolute path so a
+// relative KEENETIC_CONFIG_DIR does not depend on where the server started.
+func backupStore(dir string) (backup.Store, error) {
+	abs, err := filepath.Abs(filepath.Join(dir, "backups"))
+	return backup.Store{Dir: abs}, err
+}
+
+// backupNow copies the router's saved configuration to a file, for the user
+// to run without an assistant. The path goes to stdout, for scripts.
+func backupNow(args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	profile := fs.String("profile", defaultProfile(), "router profile to back up")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	dir, err := config.Dir()
+	if err != nil {
+		return err
+	}
+	store, err := backupStore(dir)
+	if err != nil {
+		return err
+	}
+	client, err := newClient(*profile)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	text, err := client.Text(ctx, router.StartupConfig)
+	if err != nil {
+		return err
+	}
+	path, err := store.Save(*profile, []byte(text), time.Now())
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
+	fmt.Fprintln(os.Stderr, "Backed up the router's saved configuration. The file holds the router's secrets "+
+		"unmasked: keep it like a password file. Restore it in the router's web interface.")
 	return nil
 }
 

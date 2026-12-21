@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/baranovskis/keenetic-mcp/internal/audit"
+	"github.com/baranovskis/keenetic-mcp/internal/backup"
 	"github.com/baranovskis/keenetic-mcp/internal/mcp"
 	"github.com/baranovskis/keenetic-mcp/internal/router"
 	"github.com/baranovskis/keenetic-mcp/internal/routertest"
@@ -18,9 +20,11 @@ import (
 )
 
 type env struct {
-	fake  *routertest.Fake
-	tools map[string]mcp.Tool
-	audit string
+	fake    *routertest.Fake
+	tools   map[string]mcp.Tool
+	audit   string
+	log     *audit.Log
+	backups string
 }
 
 func newEnv(t *testing.T, readOnly bool) *env {
@@ -31,12 +35,15 @@ func newEnv(t *testing.T, readOnly bool) *env {
 		t.Fatal(err)
 	}
 	e := &env{fake: f, tools: map[string]mcp.Tool{}, audit: filepath.Join(t.TempDir(), "audit.log")}
+	e.log = &audit.Log{Path: e.audit}
+	e.backups = filepath.Join(t.TempDir(), "backups")
 	deps := tools.Deps{
+		Backups:  backup.Store{Dir: e.backups},
 		Client:   func(context.Context) (*router.Client, error) { return c, nil },
 		Profile:  "test",
 		ReadOnly: readOnly,
 		MaxBytes: 60000,
-		Audit:    &audit.Log{Path: e.audit},
+		Audit:    e.log,
 	}
 	for _, tool := range tools.All(deps) {
 		e.tools[tool.Name] = tool
@@ -197,6 +204,9 @@ func TestRefusedCommandNeverReachesTheRouter(t *testing.T) {
 		`{"commands":[{"user":{"name":"eve","password":"pw-in-command"}}],"reason":"add a user"}`,
 		`{"commands":[{"known":{"host":{"mac":"x","name":"ok"}}},{"sys":{"conf":{"factory-reset":true}}}],"reason":"reset"}`,
 		`{"commands":[{"system":"reboot"}],"reason":"reboot"}`,
+		// Fail-safe is its own tool; rci_command may not touch it, in either form.
+		`{"commands":[{"system":{"configuration":{"fail-safe":{"timer":{"reboot":60}}}}}],"reason":"fail-safe"}`,
+		`{"commands":[{"parse":"system configuration fail-safe timer reboot 60"}],"reason":"fail-safe"}`,
 	} {
 		_, err := e.run(t, "rci_command", cmd)
 		if err == nil || !strings.Contains(err.Error(), "web interface") {
@@ -207,12 +217,36 @@ func TestRefusedCommandNeverReachesTheRouter(t *testing.T) {
 		t.Fatalf("a refused command reached the router: %s", e.fake.Commands)
 	}
 	entries := e.entries(t)
-	if outcomes(entries) != "refused,refused,refused" {
+	if outcomes(entries) != "refused,refused,refused,refused,refused" {
 		t.Fatalf("audit: %s", outcomes(entries))
 	}
 	raw, _ := os.ReadFile(e.audit)
 	if strings.Contains(string(raw), "pw-in-command") {
 		t.Fatal("a password in a refused command reached the audit log")
+	}
+}
+
+func TestAuditFailuresAreNotHidden(t *testing.T) {
+	e := newEnv(t, false)
+	// An unsaved change, so save_config has something to do.
+	e.mustRun(t, "rci_command", `{"commands":[{"known":{"host":{"mac":"50:ff:20:00:00:02","name":"tv"}}}],"reason":"name"}`)
+	sent := len(e.fake.Commands)
+	// A directory where the log file should be: every append fails.
+	e.log.Path = t.TempDir()
+
+	_, err := e.run(t, "rci_command", `{"commands":[{"system":"reboot"}],"reason":"reboot"}`)
+	if err == nil || !strings.Contains(err.Error(), "web interface") || !strings.Contains(err.Error(), "audit log") {
+		t.Fatalf("a refusal should say it could not be recorded: %v", err)
+	}
+	_, err = e.run(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	if err == nil || !strings.Contains(err.Error(), "not sent") {
+		t.Fatalf("a change that cannot be recorded should not be sent: %v", err)
+	}
+	if _, err := e.run(t, "save_config", `{}`); err == nil || !strings.Contains(err.Error(), "not saved") {
+		t.Fatalf("a save that cannot be recorded should not run: %v", err)
+	}
+	if len(e.fake.Commands) != sent {
+		t.Fatalf("something reached the router without a trace: %s", e.fake.Commands[sent:])
 	}
 }
 
@@ -326,11 +360,15 @@ func TestReadOnlyHasNoWriteTools(t *testing.T) {
 	if _, ok := e.tools["rci_command"]; ok {
 		t.Fatal("rci_command in read-only mode")
 	}
-	if _, ok := e.tools["save_config"]; ok {
-		t.Fatal("save_config in read-only mode")
+	for _, name := range []string{"save_config", "enable_fail_safe", "backup_config"} {
+		if _, ok := e.tools[name]; ok {
+			t.Fatalf("%s in read-only mode", name)
+		}
 	}
-	if strings.Contains(tools.Instructions(true), "rci_command") {
-		t.Fatal("read-only instructions mention a write tool")
+	for _, name := range []string{"rci_command", "enable_fail_safe"} {
+		if strings.Contains(tools.Instructions(true), name) {
+			t.Fatalf("read-only instructions mention %s", name)
+		}
 	}
 }
 
@@ -374,4 +412,186 @@ func TestLongRepliesAreCut(t *testing.T) {
 		}
 	}
 	t.Fatal("no running_config tool")
+}
+
+func TestEnableFailSafe(t *testing.T) {
+	e := newEnv(t, false)
+	out := e.mustRun(t, "enable_fail_safe", `{"seconds":300}`)
+	if !strings.Contains(out, `"saved":true`) || !strings.Contains(out, `"on":true`) || !strings.Contains(out, "300-second") {
+		t.Fatalf("want fail-safe on and saved: %s", out)
+	}
+	if e.fake.FailSafe != 300 || !slices.Equal(e.fake.Saved, e.fake.Running) {
+		t.Fatalf("the router should hold and have saved a 300-second timer: %d", e.fake.FailSafe)
+	}
+	state := e.mustRun(t, "config_state", `{}`)
+	if !strings.Contains(state, `"fail_safe":{"on":true,"action":"reboot","timer_running":false}`) {
+		t.Fatalf("config_state should report fail-safe on: %s", state)
+	}
+	// The same timer again changes nothing, and nothing is saved.
+	out = e.mustRun(t, "enable_fail_safe", `{"seconds":300}`)
+	if !strings.Contains(out, `"saved":false`) || !strings.Contains(out, "already") {
+		t.Fatalf("a repeat should be a no-op: %s", out)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,saved,attempt,unchanged" {
+		t.Fatalf("audit: %s", got)
+	}
+	// The default is the web interface's 180 seconds.
+	e.mustRun(t, "enable_fail_safe", `{}`)
+	if e.fake.FailSafe != 180 {
+		t.Fatalf("default timer: %d", e.fake.FailSafe)
+	}
+}
+
+func TestEnableFailSafeSavesNothingElse(t *testing.T) {
+	e := newEnv(t, false)
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	sent := len(e.fake.Commands)
+	_, err := e.run(t, "enable_fail_safe", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "unsaved changes") {
+		t.Fatalf("want a refusal while changes are unsaved, got %v", err)
+	}
+	e.fake.NoChecksum = true
+	if _, err := e.run(t, "enable_fail_safe", `{}`); err == nil || !strings.Contains(err.Error(), "unknown") {
+		t.Fatalf("want a refusal when the checksums cannot be read, got %v", err)
+	}
+	if len(e.fake.Commands) != sent || e.fake.FailSafe != 0 {
+		t.Fatalf("nothing should have been sent: %s", e.fake.Commands[sent:])
+	}
+}
+
+func TestEnableFailSafeChecksTheTimer(t *testing.T) {
+	e := newEnv(t, false)
+	for _, args := range []string{`{"seconds":59}`, `{"seconds":86401}`, `{"seconds":"300"}`, `{"seconds":1.5}`, `{"timer":300}`} {
+		if _, err := e.run(t, "enable_fail_safe", args); err == nil {
+			t.Errorf("%s should be refused", args)
+		}
+	}
+	if len(e.fake.Commands) != 0 {
+		t.Fatalf("a bad timer reached the router: %s", e.fake.Commands)
+	}
+}
+
+func TestRCICommandReportsFailSafe(t *testing.T) {
+	const change = `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`
+	for _, tc := range []struct {
+		name  string
+		setup func(*routertest.Fake)
+		want  string
+	}{
+		{"off", func(*routertest.Fake) {}, "Fail-safe mode is off"},
+		{"watching", func(f *routertest.Fake) { f.FailSafe = 180 }, "180 seconds left"},
+		{"not watching", func(f *routertest.Fake) { f.FailSafe = 180; f.FailSafeIgnoresRCI = true }, "will not undo it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, false)
+			tc.setup(e.fake)
+			if out := e.mustRun(t, "rci_command", change); !strings.Contains(out, tc.want) || !strings.Contains(out, `"fail_safe"`) {
+				t.Fatalf("want %q: %s", tc.want, out)
+			}
+		})
+	}
+	t.Run("not reported", func(t *testing.T) {
+		e := newEnv(t, false)
+		e.fake.NoFailSafe = true
+		if out := e.mustRun(t, "rci_command", change); strings.Contains(out, "ail-safe") {
+			t.Fatalf("firmware without fail-safe should get no fail-safe note: %s", out)
+		}
+	})
+	t.Run("saving stops the timer", func(t *testing.T) {
+		e := newEnv(t, false)
+		e.fake.FailSafe = 180
+		e.mustRun(t, "rci_command", change)
+		e.mustRun(t, "save_config", `{}`)
+		if state := e.mustRun(t, "config_state", `{}`); !strings.Contains(state, `"timer_running":false`) {
+			t.Fatalf("the timer should stop once saved: %s", state)
+		}
+	})
+}
+
+// backups lists the profile's backup files, oldest first.
+func (e *env) backupFiles(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.backups, "test", "*-startup-config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func TestSaveKeepsABackupFirst(t *testing.T) {
+	e := newEnv(t, false)
+	before := strings.Join(e.fake.Saved, "\n")
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	out := e.mustRun(t, "save_config", `{}`)
+	files := e.backupFiles(t)
+	if len(files) != 1 || !strings.Contains(out, filepath.Base(files[0])) {
+		t.Fatalf("want one backup named in the reply, got %v: %s", files, out)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The copy is of what was saved before, secrets included, so it can be restored.
+	if !strings.Contains(string(data), before) || strings.Contains(string(data), "applied") {
+		t.Fatalf("the backup should hold the configuration as it was saved before: %s", data)
+	}
+	if entries := e.entries(t); entries[len(entries)-1].Backup != files[0] {
+		t.Fatalf("the audit log should say where the backup went: %+v", entries[len(entries)-1])
+	}
+}
+
+func TestBackupConfig(t *testing.T) {
+	e := newEnv(t, false)
+	out := e.mustRun(t, "backup_config", `{}`)
+	files := e.backupFiles(t)
+	if len(files) != 1 {
+		t.Fatalf("want one backup, got %v", files)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "SECRETPSK") {
+		t.Fatal("a backup must keep the secrets, or it cannot be restored")
+	}
+	if strings.Contains(out, "SECRETPSK") {
+		t.Fatalf("the reply must give the path, never the contents: %s", out)
+	}
+	e.mustRun(t, "backup_config", `{}`)
+	if len(e.backupFiles(t)) != 2 {
+		t.Fatal("a second backup must not overwrite the first")
+	}
+	if len(e.fake.Commands) != 0 {
+		t.Fatalf("a backup must not change the router: %s", e.fake.Commands)
+	}
+}
+
+func TestNoBackupNoSave(t *testing.T) {
+	e := newEnv(t, false)
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	saved := slices.Clone(e.fake.Saved)
+	// A file where the backup folder should be: no backup can be written.
+	if err := os.MkdirAll(filepath.Dir(e.backups), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.backups, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.run(t, "save_config", `{}`)
+	if err == nil || !strings.Contains(err.Error(), "backed up") {
+		t.Fatalf("want the save refused without a backup, got %v", err)
+	}
+	if !slices.Equal(e.fake.Saved, saved) {
+		t.Fatal("the router saved although no backup was made")
+	}
+	if got := outcomes(e.entries(t)); !strings.HasSuffix(got, "attempt,failed") {
+		t.Fatalf("audit: %s", got)
+	}
+}
+
+func TestEnableFailSafeBacksUpToo(t *testing.T) {
+	e := newEnv(t, false)
+	if out := e.mustRun(t, "enable_fail_safe", `{}`); !strings.Contains(out, `"backup"`) || len(e.backupFiles(t)) != 1 {
+		t.Fatalf("turning fail-safe on saves, so it should back up first: %s", out)
+	}
 }

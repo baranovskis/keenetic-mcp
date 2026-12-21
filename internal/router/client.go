@@ -92,9 +92,13 @@ func New(cfg Config) (*Client, error) {
 	if timeout == 0 {
 		timeout = defaultTimeout
 	}
+	httpClient, err := newHTTPClient(base, timeout)
+	if err != nil {
+		return nil, err
+	}
 	return &Client{
 		base:     base,
-		http:     newHTTPClient(base, timeout),
+		http:     httpClient,
 		login:    cfg.Login,
 		password: cfg.Password,
 		pinned:   cfg.Scheme,
@@ -139,8 +143,7 @@ func (c *Client) send(ctx context.Context, method, path string, body []byte) (*r
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		var public *PublicAddressError
-		if errors.As(err, &public) {
+		if public, ok := errors.AsType[*PublicAddressError](err); ok {
 			return nil, public
 		}
 		return nil, &TransportError{Host: c.Address(), Err: unwrapURLError(err)}
@@ -218,8 +221,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 		scheme, err = SchemeNDW2, c.loginNDW2(ctx, probe.header)
 	}
 	if err != nil {
-		var auth *AuthError
-		if errors.As(err, &auth) {
+		if _, ok := errors.AsType[*AuthError](err); ok {
 			c.failedAt = time.Now()
 		}
 		return err
@@ -229,8 +231,7 @@ func (c *Client) authenticate(ctx context.Context) error {
 }
 
 func unwrapURLError(err error) error {
-	var u *url.Error
-	if errors.As(err, &u) {
+	if u, ok := errors.AsType[*url.Error](err); ok {
 		return u.Err
 	}
 	return err

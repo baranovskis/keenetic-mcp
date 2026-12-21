@@ -5,7 +5,7 @@ package routertest
 
 import (
 	"crypto/hmac"
-	"crypto/md5"
+	"crypto/md5" // #nosec G501 -- the fake speaks the router's ndw2 login and checksum, both MD5
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha3"
@@ -17,7 +17,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +50,21 @@ type Fake struct {
 	NoChecksum bool
 	// Reads lists every path read with GET under /rci/.
 	Reads []string
+
+	// FailSafe is the fail-safe timer in seconds; 0 means the mode is off.
+	FailSafe int
+	// NoFailSafe leaves the fail-safe block out of show/last-change, as
+	// firmware without the mode would.
+	NoFailSafe bool
+	// FailSafeIgnoresRCI keeps the timer from watching changes sent over
+	// RCI, should the real router watch only its web interface.
+	FailSafeIgnoresRCI bool
+	// failSafeLeft is the running timer; 0 when nothing is watched.
+	failSafeLeft int
 }
+
+// The one CLI line the fake accepts through parse.
+var failSafeLine = regexp.MustCompile(`^system configuration fail-safe timer reboot (\d+)$`)
 
 type scram struct {
 	clientNonce, nonce, salt64 string
@@ -62,6 +78,7 @@ const cookieName = "kn_sid_test"
 
 // New starts a fake router that offers ndw4 and accepts ndw2.
 func New(t *testing.T) *Fake {
+	t.Helper()
 	f := &Fake{
 		Login: "admin", Password: "correct horse", Realm: "Keenetic Test",
 		OfferNDW4: true, AcceptNDW2: true,
@@ -84,10 +101,7 @@ func New(t *testing.T) *Fake {
 }
 
 // Host is the address to give the client, such as 127.0.0.1:53021.
-func (f *Fake) Host() string {
-	u, _ := url.Parse(f.srv.URL)
-	return u.Host
-}
+func (f *Fake) Host() string { return f.srv.Listener.Addr().String() }
 
 // Expire ends every session, as an idle gap of five minutes does.
 func (f *Fake) Expire() {
@@ -98,7 +112,7 @@ func (f *Fake) Expire() {
 
 // Checksum is what the router reports for a configuration.
 func Checksum(lines []string) string {
-	sum := md5.Sum([]byte(strings.Join(lines, "\n")))
+	sum := md5.Sum([]byte(strings.Join(lines, "\n"))) // #nosec G401 -- the router's own checksum format
 	return hex.EncodeToString(sum[:])
 }
 
@@ -127,7 +141,7 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 
 func (f *Fake) loggedIn(r *http.Request) bool {
 	c, err := r.Cookie(cookieName)
-	return err == nil && f.sessions[c.Value]
+	return err == nil && c != nil && f.sessions[c.Value]
 }
 
 func (f *Fake) authProbe(w http.ResponseWriter, r *http.Request) {
@@ -139,15 +153,15 @@ func (f *Fake) authProbe(w http.ResponseWriter, r *http.Request) {
 	challenge := random(24)
 	f.sessions[sid] = false
 	f.ndw2[sid] = challenge
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: sid, Path: "/", HttpOnly: true})
-	offer := fmt.Sprintf(`x-ndw2-interactive realm="%s" challenge="%s" session_cookie="%s"`, f.Realm, challenge, cookieName)
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: sid, Path: "/", HttpOnly: true}) // #nosec G124 -- the cookie the router sets, over a test server's plain HTTP
+	offer := fmt.Sprintf(`x-ndw2-interactive realm=%q challenge=%q session_cookie=%q`, f.Realm, challenge, cookieName)
 	if f.OfferNDW4 {
 		offer += `, x-ndw4-interactive endpoint="/auth"`
 	}
 	w.Header().Set("WWW-Authenticate", offer)
 	if f.AcceptNDW2 {
-		w.Header().Set("X-NDM-Realm", f.Realm)
-		w.Header().Set("X-NDM-Challenge", challenge)
+		w.Header().Set("X-Ndm-Realm", f.Realm)
+		w.Header().Set("X-Ndm-Challenge", challenge)
 	}
 	w.WriteHeader(http.StatusUnauthorized)
 }
@@ -166,7 +180,7 @@ func (f *Fake) authPost(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case in["password"] != "":
-		inner := md5.Sum([]byte(f.Login + ":" + f.Realm + ":" + f.Password))
+		inner := md5.Sum([]byte(f.Login + ":" + f.Realm + ":" + f.Password)) // #nosec G401 -- the router defines ndw2 with MD5
 		outer := sha256.Sum256([]byte(f.ndw2[sid] + hex.EncodeToString(inner[:])))
 		if !f.AcceptNDW2 || in["password"] != hex.EncodeToString(outer[:]) {
 			f.BadLogins++
@@ -248,7 +262,7 @@ func sign(key []byte, message string) []byte {
 
 func reply(w http.ResponseWriter, v any) {
 	data, _ := json.Marshal(v)
-	w.Header().Set("X-NDM-Data", base64.StdEncoding.EncodeToString(data))
+	w.Header().Set("X-Ndm-Data", base64.StdEncoding.EncodeToString(data))
 	w.WriteHeader(http.StatusUnauthorized)
 }
 
@@ -264,6 +278,16 @@ func (f *Fake) read(w http.ResponseWriter, path string) {
 		last := map[string]any{"date": "today", "user": f.Login, "agent": "http/rci"}
 		if !f.NoChecksum {
 			last["checksum"] = Checksum(f.Running)
+		}
+		if !f.NoFailSafe {
+			action := ""
+			if f.FailSafe > 0 {
+				action = "reboot"
+			}
+			last["fail-safe"] = map[string]any{
+				"action": action, "unsaved": f.failSafeLeft > 0, "time-left": f.failSafeLeft,
+				"rollback": false, "blocked": false,
+			}
 		}
 		v = last
 	case "show/ip/hotspot":
@@ -288,8 +312,11 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 	f.Commands = append(f.Commands, json.RawMessage(body))
 	text := string(body)
 	switch {
+	case strings.HasPrefix(text, `{"parse"`):
+		f.parse(w, body)
 	case strings.Contains(text, `"save"`):
 		f.Saved = append([]string(nil), f.Running...)
+		f.failSafeLeft = 0
 		_, _ = io.WriteString(w, `{"status":[{"status":"message","message":"saving (http/rci)."}]}`)
 	case strings.Contains(text, `"bogus"`), strings.HasPrefix(text, `{"show"`):
 		_, _ = io.WriteString(w, `{}`)
@@ -297,8 +324,37 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"ip":{"status":[{"status":"error","code":"1","ident":"Test","message":"unable to apply"}]}}`)
 	default:
 		f.Running = append(f.Running[:len(f.Running)-1], "    applied "+text, "!")
+		if f.FailSafe > 0 && !f.FailSafeIgnoresRCI {
+			f.failSafeLeft = f.FailSafe
+		}
 		_, _ = io.WriteString(w, `{"status":[{"status":"message","message":"applied."}]}`)
 	}
+}
+
+// parse runs the fail-safe CLI line, the only one the fake knows. The setting
+// lives in the system block, as a configuration line does.
+func (f *Fake) parse(w http.ResponseWriter, body []byte) {
+	var in struct {
+		Parse string `json:"parse"`
+	}
+	n := 0
+	if json.Unmarshal(body, &in) == nil {
+		if m := failSafeLine.FindStringSubmatch(in.Parse); len(m) == 2 {
+			n, _ = strconv.Atoi(m[1])
+		}
+	}
+	if n < 60 || n > 86400 {
+		io.WriteString(w, `{"parse":{"status":[{"status":"error","code":"7","ident":"Command::Base","message":"invalid command"}]}}`)
+		return
+	}
+	line := fmt.Sprintf("    configuration fail-safe timer reboot %d", n)
+	if i := slices.IndexFunc(f.Running, func(l string) bool { return strings.Contains(l, "fail-safe") }); i >= 0 {
+		f.Running[i] = line
+	} else {
+		f.Running = slices.Insert(f.Running, 1, line)
+	}
+	f.FailSafe = n
+	fmt.Fprintf(w, `{"parse":{"status":[{"status":"message","code":"0","ident":"Core::System::Mtd::ConfigStorage","message":"Enabled a %d-second fail-safe \"reboot\" timer."}]}}`, n)
 }
 
 func random(n int) string {

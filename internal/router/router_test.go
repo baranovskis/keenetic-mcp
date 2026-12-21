@@ -115,8 +115,7 @@ func TestPlainHTTPStaysOnTheLAN(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		_, err = c.Get(ctx, "show/version")
 		cancel()
-		var public *router.PublicAddressError
-		if !errors.As(err, &public) {
+		if _, ok := errors.AsType[*router.PublicAddressError](err); !ok {
 			t.Fatalf("%s: want a PublicAddressError, got %v", host, err)
 		}
 	}
@@ -125,7 +124,7 @@ func TestPlainHTTPStaysOnTheLAN(t *testing.T) {
 func TestParseHost(t *testing.T) {
 	good := map[string]string{
 		"192.168.1.1":          "192.168.1.1",
-		" 192.168.1.1:8080 ":   "192.168.1.1:8080",
+		" 192.168.1.1:8080 ":   "192.168.1.1:8080", //nolint:gocritic // the spaces are the input under test
 		"https://router.lan":   "https://router.lan",
 		"http://192.168.1.1/":  "192.168.1.1",
 		"[fd00::1]":            "[fd00::1]",

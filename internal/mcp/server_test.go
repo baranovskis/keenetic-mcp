@@ -49,7 +49,7 @@ func exchange(t *testing.T, s *Server, lines ...string) []reply {
 		t.Fatal(err)
 	}
 	var replies []reply
-	for _, line := range strings.Split(strings.TrimRight(out.String(), "\n"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimRight(out.String(), "\n"), "\n") {
 		if line == "" {
 			continue
 		}

@@ -49,7 +49,7 @@ type credentialManager struct{}
 
 func system() (Store, error) {
 	if err := advapi32.Load(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return credentialManager{}, nil
 }
@@ -81,13 +81,13 @@ func (credentialManager) Set(account, secret string) error {
 		TargetName:         name,
 		UserName:           user,
 		Persist:            credPersistLocalMachine,
-		CredentialBlobSize: uint32(len(blob)),
+		CredentialBlobSize: uint32(len(blob)), // #nosec G115 -- check caps the secret at maxSecret bytes
 		CredentialBlob:     &blob[0],
 	}
-	ok, _, callErr := credWrite.Call(uintptr(unsafe.Pointer(&cred)), 0)
+	ok, _, callErr := credWrite.Call(uintptr(unsafe.Pointer(&cred)), 0) // #nosec G103 -- CredWriteW takes the struct by address
 	runtime.KeepAlive(blob)
 	if ok == 0 {
-		return fmt.Errorf("Credential Manager refused to store the password: %w", callErr)
+		return fmt.Errorf("the Credential Manager refused to store the password: %w", callErr)
 	}
 	return nil
 }
@@ -101,18 +101,21 @@ func (credentialManager) Get(account string) (string, error) {
 		return "", err
 	}
 	var cred *credential
-	ok, _, callErr := credRead.Call(uintptr(unsafe.Pointer(name)), credTypeGeneric, 0, uintptr(unsafe.Pointer(&cred)))
+	ok, _, callErr := credRead.Call(uintptr(unsafe.Pointer(name)), credTypeGeneric, 0, uintptr(unsafe.Pointer(&cred))) // #nosec G103 -- CredReadW takes the name and the result pointer by address
 	if ok == 0 {
 		if errors.Is(callErr, syscall.ERROR_NOT_FOUND) {
 			return "", ErrNotFound
 		}
 		return "", fmt.Errorf("could not read from Credential Manager: %w", callErr)
 	}
-	defer credFree.Call(uintptr(unsafe.Pointer(cred)))
+	if cred == nil {
+		return "", errors.New("the Credential Manager reported success but returned no credential")
+	}
+	defer free(cred)
 	if cred.CredentialBlobSize == 0 || cred.CredentialBlob == nil {
 		return "", ErrNotFound
 	}
-	blob := unsafe.Slice(cred.CredentialBlob, cred.CredentialBlobSize)
+	blob := unsafe.Slice(cred.CredentialBlob, cred.CredentialBlobSize) // #nosec G103 -- the blob Windows allocated, CredentialBlobSize bytes long
 	secret := string(blob)
 	// The copy Windows allocated is freed above; wipe it first.
 	clear(blob)
@@ -127,9 +130,15 @@ func (credentialManager) Delete(account string) error {
 	if err != nil {
 		return err
 	}
-	ok, _, callErr := credDelete.Call(uintptr(unsafe.Pointer(name)), credTypeGeneric, 0)
+	ok, _, callErr := credDelete.Call(uintptr(unsafe.Pointer(name)), credTypeGeneric, 0) // #nosec G103 -- CredDeleteW takes the name by address
 	if ok == 0 && !errors.Is(callErr, syscall.ERROR_NOT_FOUND) {
 		return fmt.Errorf("could not delete from Credential Manager: %w", callErr)
 	}
 	return nil
+}
+
+// free hands back the credential CredReadW allocated.
+func free(cred *credential) {
+	//nolint:errcheck // CredFree returns nothing; Call's error is whatever GetLastError last held.
+	credFree.Call(uintptr(unsafe.Pointer(cred))) // #nosec G103 -- CredFree takes the pointer CredReadW gave
 }

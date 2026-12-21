@@ -104,11 +104,29 @@ about it, and what it does not cover.
   required. Unknown arguments are refused, not ignored.
 - **Audit first.** Every write is recorded in `audit.log` before it is sent. If
   the record cannot be written, the change is not sent. Commands are masked
-  before they are recorded.
+  before they are recorded. If the outcome cannot be added afterwards, the
+  tool's reply says so instead of passing over it.
 - **Nothing permanent without you.** Writes change the running configuration
   only. Saving is a separate tool, meant for after you have seen `config_diff`.
 - **Silent no-ops are reported.** The router accepts unknown settings and does
   nothing, so each write compares the configuration checksum before and after.
+- **No save without a backup.** Before every save, the saved configuration is
+  copied to a new file under `backups`. If the copy fails, nothing is saved.
+  Files are created with `O_EXCL` and mode 0600 in a 0700 folder, so an
+  existing file, or a link planted at the name, is never written through. The
+  server never deletes a backup. Tools return a backup's path, never its
+  contents, and the audit log records the path.
+- **No restore.** The router's API accepts no configuration upload, and a
+  restored file could bring back accounts, admin access or remote management
+  that the guard refuses. Restoring is done in the web interface.
+- **Fail-safe can be turned on, never off.** `enable_fail_safe` sends one
+  command, `system configuration fail-safe timer reboot <seconds>`, written by
+  the server from a number it has checked (60 to 86400). It goes through
+  `parse`, because the firmware documents only the CLI form. This is the one
+  `parse` the server ever sends: `rci_command` still refuses `parse` and all of
+  `system configuration`. Turning the mode on ends in a save, so it is refused
+  while other changes are unsaved, or while the checksums cannot tell. Turning
+  it off is left to the web interface.
 - **`--read-only` removes the write tools entirely.** They are not just
   disabled: the model never sees them.
 
@@ -119,7 +137,9 @@ about it, and what it does not cover.
 - The MCP layer is written here. The official Go SDK would also pull in OAuth,
   JWT, a JSON encoder with hand-written assembly and a URI-template parser,
   none of which a local stdio server uses.
-- `govulncheck ./...` reports no known vulnerabilities at the time of writing.
+- CI runs govulncheck on every push and pull request, and daily, for each
+  operating system the code is built for. golangci-lint with gosec in audit
+  mode, nilaway and a dead-code check run on every push and pull request.
 
 ## Not covered
 
@@ -129,14 +149,27 @@ about it, and what it does not cover.
   settings are ordinary configuration and are allowed. A forward can expose a
   device to the internet, and a Wi-Fi or LAN change can cut this computer off.
   Unsaved changes are lost on reboot, which is a way back from a bad change.
-  The control is the MCP client's approval prompt: read each command before
-  approving it.
-- **File permissions on Windows.** `config.json` and `audit.log` are created
-  with mode 0600, which Windows ignores, so they rely on the per-user ACL of
-  `%AppData%`. Neither file holds a password.
+  With fail-safe mode on, the router should take that way back by itself when
+  a change leaves it unreachable. Whether its timer watches changes sent
+  through the API, and not only the web interface, is read from the router
+  in each `rci_command` reply, not assumed. The control is the MCP client's
+  approval prompt: read each command before approving it.
+- **Backups hold secrets.** A backup must be restorable, so it keeps the
+  router's Wi-Fi keys, password hashes and private keys unmasked, as the web
+  interface's own download does. The model is never sent a backup's contents,
+  and is told not to open one, but a model with file access of its own (an
+  agent with a shell, say) could read the file as you could. If that matters,
+  start the server with `--read-only`, which offers no tool that saves or backs
+  up, and make backups with `keenetic-mcp backup` yourself.
+- **File permissions on Windows.** `config.json`, `audit.log` and backups are
+  created with mode 0600, which Windows ignores, so they rely on the per-user
+  ACL of `%AppData%`. `config.json` and `audit.log` hold no password; backups
+  hold the router's secrets, as above.
 - **Other firmware.** The login schemes follow the published protocol
   descriptions and are tested against a fake router, not yet against every
-  KeeneticOS version.
+  KeeneticOS version. The same goes for fail-safe: the command is the one
+  Keenetic documents, and its state is read from `show/last-change` in the
+  shape observed on KeeneticOS 5.1.3.
 
 ## Reporting
 

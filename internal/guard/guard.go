@@ -8,7 +8,9 @@
 package guard
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -22,7 +24,7 @@ type Rule struct {
 // Rules is the floor. RCI mirrors the CLI, so these are CLI paths.
 var Rules = []Rule{
 	{[]string{"user"}, "accounts, passwords and their rights"},
-	{[]string{"system", "configuration"}, "factory reset and restoring configurations (saving is the save_config tool)"},
+	{[]string{"system", "configuration"}, "factory reset and restoring configurations (saving is the save_config tool, fail-safe the enable_fail_safe tool)"},
 	{[]string{"system", "reboot"}, "rebooting, which also throws away unsaved changes"},
 	{[]string{"system", "firmware"}, "firmware updates"},
 	{[]string{"components"}, "installing and removing firmware components"},
@@ -98,7 +100,7 @@ func walk(node any, path []string) error {
 			}
 			split := words(strings.ToLower(k), false)
 			if len(split) == 0 {
-				return fmt.Errorf("refused: a command has an empty key")
+				return errors.New("refused: a command has an empty key")
 			}
 			next, err := extend(path, split)
 			if err != nil {
@@ -133,7 +135,7 @@ func walk(node any, path []string) error {
 
 // extend adds words to path one at a time, checking the path after each.
 func extend(path, add []string) ([]string, error) {
-	next := path[:len(path):len(path)]
+	next := slices.Clip(path)
 	for _, w := range add {
 		if w == "no" {
 			continue

@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New vulnerabilities are published against code that has not changed, so the
+  # scan also runs daily rather than only when someone pushes.
+  schedule:
+    - cron: "17 4 * * *"
+
+# Read the code, nothing else: no job here writes to the repository.
+permissions:
+  contents: read
+
+# A newer push supersedes an older one: its run covers the older commits too.
+# Grouped by event as well as ref, so a push never cancels the daily scan.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # T0, the fast lane: fmt, tidy, vet, lint, nilaway, dead code and tests,
+  # each across every build-tag GOOS where that matters.
+  t0-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Actions are pinned by commit, not tag: a tag can be moved to other code.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Leave no token in .git/config for later steps to find.
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          # A shared build cache is a way for one run to influence the next;
+          # this module is small enough to build from nothing.
+          cache: false
+
+      - name: Put GOBIN on PATH
+        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install the pinned analyzers
+        run: make analyzers
+
+      - name: T0 (fmt, tidy, vet, lint, nilaway, deadcode, test)
+        run: make t0
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Put GOBIN on PATH
+        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install govulncheck
+        run: make govulncheck-tool
+
+      - name: Reachable vulnerabilities
+        run: make vulncheck

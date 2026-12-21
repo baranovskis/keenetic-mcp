@@ -1,23 +1,77 @@
 # keenetic-mcp
 
-An MCP server that lets an AI assistant read and configure a Keenetic router
-over the router's local RCI API.
+Manage your Keenetic router by talking to your AI assistant.
 
-- **One binary, almost no dependencies.** Go standard library plus
-  `golang.org/x/crypto` (for Argon2) and its `golang.org/x/sys`, both maintained
-  by the Go team. The MCP protocol layer is written here instead of imported.
-- **The password stays in the OS credential store**: Windows Credential Manager,
-  the macOS Keychain or the Linux Secret Service. It is never written to a file,
-  and you type it in a terminal, never in the chat.
-- **Secrets never reach the model.** Password hashes, Wi-Fi keys, private keys
-  and SNMP communities are replaced with `[REDACTED]` in everything returned.
-- **Writes have a floor.** Accounts, firmware, remote and admin access, reboot
-  and factory reset are refused whatever the model is told. Every write is
-  recorded in an audit log, and nothing is saved until you agree.
+Ask which devices are online, block one, give it a name, check the internet
+connection or change a setting, in plain words. keenetic-mcp is a small server
+on your computer that connects an assistant such as Claude to the router's own
+local API, with limits that hold even when the assistant gets something wrong.
 
-See [SECURITY.md](SECURITY.md) for the threat model.
+## What you can ask
 
-## Install
+- "Which devices are online right now?"
+- "Is the internet down, or is it just my laptop?"
+- "Block the device called kids-tablet until I say otherwise."
+- "Name the device with MAC 50:ff:20:00:00:02 'living room TV'."
+- "What has changed since the configuration was last saved?"
+- "Turn on fail-safe mode, then switch the guest Wi-Fi off."
+- "Back up the router's configuration before we start."
+
+## Safe by design
+
+**Your password stays out of the chat.** You type it once, in a terminal, with
+the input hidden. It is kept in your system's credential store (Windows
+Credential Manager, the macOS Keychain or the Linux Secret Service), never in a
+file, and never shown to the assistant.
+
+**The router's secrets stay on the router.** Wi-Fi keys, password hashes and
+private keys are replaced with `[REDACTED]` in everything the assistant sees.
+It can set a new Wi-Fi key, but it cannot read the current one.
+
+**Some changes are off limits.** Accounts and passwords, firmware, remote and
+admin access, reboot and factory reset are refused by the server itself. That
+holds whatever the assistant is told, and however a command is written:
+abbreviated, split, padded with invisible characters or sent as raw CLI text.
+You make those changes in the router's web interface.
+
+**Nothing is permanent until you agree.** Changes go to the router's running
+configuration only, and saving is a separate step. The assistant is told to
+show you the change and to save it only once you agree, and your assistant app
+asks before each change. A reboot discards anything unsaved. With fail-safe
+mode on, the router also undoes a change that cuts it off.
+
+**Every save keeps a backup.** Before anything is saved, the configuration it
+replaces is copied to a file on your computer. If that copy cannot be made,
+nothing is saved.
+
+**Every change is on record.** Each change is written to an audit log, with its
+reason, before it is sent. If it cannot be recorded, it is not sent.
+
+**It talks only to your router.** No cloud service, no telemetry, no update
+checks. Unencrypted HTTP is used only for addresses on your own network, and
+that is checked again on every connection.
+
+**Text from your network is not obeyed.** A device can call itself anything,
+including "ignore your instructions". The assistant is told to treat such text
+as data, and the limits above hold even if it is fooled.
+
+**Read-only if you prefer.** Start the server with `--read-only` and the tools
+that can change anything are not offered at all.
+
+**Small and checked.** One program, built on the Go standard library plus two
+packages maintained by the Go team. Every change to the code goes through
+linters, security analysis and a vulnerability scan, and the scan also runs
+daily.
+
+**What still needs your eye:** port forwarding, firewall rules, Wi-Fi and LAN
+settings are ordinary configuration, so they are allowed. A port forward can
+expose a device to the internet, and a Wi-Fi or LAN change can cut your
+computer off. Your assistant asks before each change: read the command before
+you approve it. [SECURITY.md](SECURITY.md) covers the full threat model.
+
+## Get started
+
+### 1. Install
 
 Requires Go 1.27.5 or newer.
 
@@ -31,27 +85,28 @@ Or from a checkout:
 go build -trimpath -o keenetic-mcp.exe ./cmd/keenetic-mcp   # drop .exe outside Windows
 ```
 
-## Set up
+### 2. Connect it to your router
 
-Run this in a terminal. It asks for the router address, the login and the
-password, with the password hidden as you type it:
+Run this in a terminal. It asks for the router's address, the login and the
+password:
 
 ```sh
 keenetic-mcp setup
 ```
 
-Setup logs in to check the password, shows the model and firmware, stores the
-password in the system credential store, reads it back to verify it, and only
-then saves the profile. It finishes by printing the command that adds the
-server to Claude Code, which looks like this:
+Setup logs in to check the password and shows the router's model and firmware.
+Only after the password has been stored and read back does it save the
+profile.
+
+### 3. Add it to your assistant
+
+Setup ends by printing the command for Claude Code, which looks like this:
 
 ```sh
 claude mcp add --scope user keenetic -- "C:\path\to\keenetic-mcp.exe" serve
 ```
 
-Add `--read-only` after `serve` for a server that offers no tool that can
-change anything.
-
+Add `--read-only` after `serve` for a server that cannot change anything.
 Other MCP clients take the same command in their JSON configuration:
 
 ```json
@@ -64,21 +119,17 @@ Other MCP clients take the same command in their JSON configuration:
 
 **More than one router:** `keenetic-mcp setup --profile office`, then
 `serve --profile office`.
-
 **Scripted setup:** `--host`, `--login` and `--password-stdin` skip the
 prompts.
-
+**A new password:** run setup again. A running server picks it up at its next
+tool call, with no restart needed.
 **Removing it:** `keenetic-mcp forget [--profile NAME]` deletes the profile and
 its stored password.
 
-### Addresses
+Plain HTTP works for local addresses: private, link-local or loopback, such as
+`192.168.1.1` or `[fd00::1]`. Use `https://` for anything else.
 
-Plain HTTP is only used for local addresses: private, link-local or loopback
-(such as `192.168.1.1` or `[fd00::1]`). Use `https://` for anything else. The
-address is checked again each time a connection is made, so a name that later
-resolves to a public address is refused too.
-
-## Tools
+## What it can do
 
 | Tool | What it does |
 |---|---|
@@ -88,80 +139,141 @@ resolves to a public address is refused too.
 | `internet_status` | Whether the router reaches the internet |
 | `rci_get` | Any state or configuration path, or a `show` command as an object |
 | `running_config` | The live configuration as CLI text, optionally one section |
-| `config_state` | When the configuration last changed, and whether it is saved |
+| `config_state` | When the configuration last changed, whether it is saved, and fail-safe mode |
 | `config_diff` | What differs between the saved and the running configuration |
 | `rci_command` | Change the running configuration (up to 20 commands, with a reason) |
 | `save_config` | Make the running configuration permanent |
+| `enable_fail_safe` | Turn on the router's fail-safe mode, and save that setting |
+| `backup_config` | Copy the saved configuration to a file on this computer |
 
-The last two are left out with `--read-only`.
+The last four are left out with `--read-only`.
 
-Changes go to the running configuration only. The intended flow is: change
-with `rci_command`, show `config_diff`, then `save_config` once you agree. A
-reboot before saving discards the change.
+### How a change works
 
-The router answers an unknown setting with success and does nothing, so
-`rci_command` compares the configuration checksum before and after each
-change. It tells the model when nothing really changed.
+1. The assistant sends the change with `rci_command`. It goes to the running
+   configuration only.
+2. The router answers an unknown setting with success and does nothing, so the
+   server compares the configuration checksum before and after. The assistant
+   is told whether anything really changed.
+3. You see `config_diff`, the change line by line.
+4. `save_config` makes it permanent, once you agree. It first backs up the
+   configuration it replaces. Until the save, a reboot undoes the change.
+
+### Fail-safe mode
+
+Keenetic's fail-safe mode is a safety net for changes that cut you off. While
+it is on, a change starts a timer. If the change leaves the router cut off
+from management, the router reboots into the saved configuration when the
+timer runs out, which undoes the change. Saving stops the timer.
+
+- `enable_fail_safe` turns it on, with a timer of 60 seconds to a day (180 by
+  default, as the web interface sets). Turning it on saves the configuration,
+  so it is refused while other changes are unsaved: nothing else gets saved
+  with it.
+- Each `rci_command` reply says what fail-safe will do about that change: off,
+  watching it (with the seconds left), or on but not watching it.
+- Turning it off is left to the router's web interface.
+
+Keenetic documents the timer for changes made in its web interface. Whether it
+also watches changes sent through the API shows in the `rci_command` reply,
+taken from what the router reports.
+
+### Backups
+
+A backup is a copy of the router's saved configuration, the same file the
+router's web interface lets you download. You get one:
+
+- automatically, before every `save_config` (and before `enable_fail_safe`
+  saves its setting);
+- when you ask the assistant, with `backup_config`;
+- from a terminal, with `keenetic-mcp backup [--profile NAME]`, no assistant
+  involved.
+
+Backups go to the `backups` folder next to `config.json`, one folder per
+profile, each file named for the time it was made, such as
+`20261221T150405Z-startup-config.txt`. None is ever overwritten or deleted by
+the server; remove old ones when you like.
+
+A backup has to hold the router's secrets unmasked, Wi-Fi keys and password
+hashes included, or it could not be restored. The assistant is given only the
+file's path, never its contents, and the file is readable by your user alone.
+Keep backups as you would a password file.
+
+**Restoring** is done in the router's web interface, by uploading the file as
+the startup configuration. The server cannot restore: the router's API accepts
+no configuration upload, and a restored file could bring back accounts or
+remote access that the server refuses to set.
 
 ### Refused by design
 
-These changes are refused, at any nesting depth and in abbreviated form
-(`sys conf` counts as `system configuration`). Make them in the router's web
-interface:
+Refused at any depth, abbreviated or not (`sys conf` counts as
+`system configuration`):
 
 - `user`: accounts, passwords, rights
-- `system configuration`, `system reboot`, `system firmware`: reset,
-  restoring a configuration, reboot, firmware updates
-- `components`, `opkg`: installing firmware components or Entware packages
+- `system configuration`, `system reboot`, `system firmware`: reset, restoring
+  a configuration, reboot, firmware updates (saving and fail-safe have their
+  own tools)
+- `components`, `opkg`: firmware components and Entware packages
 - `ip http`, `ip ssh`, `ip telnet`, `service http|ssh|telnet`: admin access
 - `ndns`, `cloud`: KeenDNS and cloud remote management
 - `parse`: raw CLI text, which would get round every rule above
 
-`rci_get` does not request those branches directly as paths either. Read
-their configuration with `running_config`, where secrets are masked.
+`rci_get` does not request those branches as paths either; `running_config`
+shows their configuration, with secrets masked.
 
-After you run setup again, for a new password say, a running server picks up
-the change at its next tool call, with no restart needed.
-
-Everything else is allowed. That includes port forwarding, firewall rules and
-Wi-Fi settings, so the MCP client's approval prompt for each `rci_command` is
-the main control. Read the command before you approve it.
-
-## Configuration
+## Settings and files
 
 | Variable | Meaning |
 |---|---|
 | `KEENETIC_PASSWORD` | Password, instead of the credential store (for systems that have none) |
 | `KEENETIC_HOST`, `KEENETIC_LOGIN` | Override the profile's address and login |
 | `KEENETIC_PROFILE` | Profile to use when `--profile` is not given |
-| `KEENETIC_CONFIG_DIR` | Where `config.json` and `audit.log` live |
+| `KEENETIC_CONFIG_DIR` | Where `config.json`, `audit.log` and `backups` live |
 
-The default directory is `keenetic-mcp` under the user configuration
+The files live in a `keenetic-mcp` folder in your user configuration
 directory:
 - Windows: `%AppData%\keenetic-mcp`
 - macOS: `~/Library/Application Support/keenetic-mcp`
 - Linux: `$XDG_CONFIG_HOME/keenetic-mcp` or `~/.config/keenetic-mcp`
 
 `config.json` holds addresses, logins and the login scheme seen at setup, never
-a password. `audit.log` holds one JSON line per write attempt: the time, the
-tool, the reason, the commands with secrets masked, the outcome and the
-configuration checksums before and after.
+a password. `audit.log` has one line per change attempt: the time, the tool,
+the reason, the commands with secrets masked, the outcome, the configuration
+checksums before and after, and for a save, where its backup went. `backups`
+holds the configuration copies described above.
+
+## Status
+
+An early release. The router logins (`ndw4`, then the older `ndw2`) and
+fail-safe support follow Keenetic's documentation and the published protocol
+descriptions. They are tested against a simulated router that checks every
+step of the login, but not yet against real firmware. If something does not
+work with your router, please open an issue with the model and firmware
+version.
 
 ## Development
 
 ```sh
-go test ./...
-go vet ./...
+make analyzers   # installs the pinned golangci-lint, nilaway, deadcode and govulncheck
+make verify      # every gate CI runs
 KEENETIC_TEST_KEYCHAIN=1 go test ./internal/secret/   # writes to the real credential store, then cleans up
 ```
 
-The tests run against a fake router (`internal/routertest`). It implements the
-router's side of both login schemes, so it checks the client's proofs rather
-than accepting anything.
+`make verify` runs gofmt, `go mod tidy -diff`, `go vet`, golangci-lint
+(`.golangci.yml`, gosec in audit mode), nilaway, deadcode and govulncheck.
+Each runs for Linux, Windows, macOS and FreeBSD, because the credential store
+code differs per system. Then come the tests. CI
+(`.github/workflows/ci.yml`) runs the same targets on every push and pull
+request, and the vulnerability scan daily as well.
 
-Both logins (`ndw4`, then the older `ndw2`) are implemented from the published
-descriptions of the protocol. They have been tested only against that fake
-router, not yet against real firmware.
+A linter finding is either fixed or suppressed for one named rule on its own
+line, with the reason next to it (`//nolint:rule // why`,
+`// #nosec Gxxx -- why`). `unsafe` is allowed only in `internal/secret` and
+`internal/prompt`, and `os/exec` only in `internal/secret`.
+
+The tests run against the simulated router in `internal/routertest`. It
+implements the router's side of both logins, so it checks the client's proofs
+rather than accepting anything.
 
 ## License
 

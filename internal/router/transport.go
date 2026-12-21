@@ -68,7 +68,7 @@ func lanAddress(ip netip.Addr) bool {
 	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback()
 }
 
-func newHTTPClient(base *url.URL, timeout time.Duration) *http.Client {
+func newHTTPClient(base *url.URL, timeout time.Duration) (*http.Client, error) {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		// Never through a proxy from the environment: HTTP_PROXY would hand the
@@ -112,7 +112,10 @@ func newHTTPClient(base *url.URL, timeout time.Duration) *http.Client {
 	}
 
 	// The router picks a random cookie name per session; a jar handles that.
-	jar, _ := cookiejar.New(nil)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, err
+	}
 	return &http.Client{
 		Transport: transport,
 		Jar:       jar,
@@ -120,5 +123,5 @@ func newHTTPClient(base *url.URL, timeout time.Duration) *http.Client {
 		// A redirect would send the next request, cookie included, wherever
 		// the response pointed. The router has no reason to redirect the API.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	}, nil
 }

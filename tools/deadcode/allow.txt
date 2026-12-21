@@ -1,0 +1,2 @@
+# Functions deadcode reports that must stay, one per line as "path: unreachable func: Name", with why.
+# Keep this list short: a line here is a promise that the function is needed although nothing calls it.

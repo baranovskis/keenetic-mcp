@@ -9,19 +9,30 @@ import (
 	"unsafe"
 )
 
-func echoOff(f *os.File) (func(), error) {
+func echoOff(f *os.File) (func() error, error) {
 	fd := f.Fd()
 	var saved syscall.Termios
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlGet, uintptr(unsafe.Pointer(&saved))); errno != 0 {
+	if err := ioctl(fd, ioctlGet, &saved); err != nil {
 		return nil, ErrNoTerminal
 	}
 	quiet := saved
 	quiet.Lflag &^= syscall.ECHO
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlSet, uintptr(unsafe.Pointer(&quiet))); errno != 0 {
-		return nil, errno
+	if err := ioctl(fd, ioctlSet, &quiet); err != nil {
+		return nil, err
 	}
 	var once sync.Once
-	return func() {
-		once.Do(func() { syscall.Syscall(syscall.SYS_IOCTL, fd, ioctlSet, uintptr(unsafe.Pointer(&saved))) })
+	var err error
+	return func() error {
+		once.Do(func() { err = ioctl(fd, ioctlSet, &saved) })
+		return err
 	}, nil
+}
+
+// ioctl gets or sets the terminal's attributes. The kernel takes the struct
+// by address, which only unsafe can give a system call.
+func ioctl(fd, request uintptr, t *syscall.Termios) error {
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, request, uintptr(unsafe.Pointer(t))); errno != 0 { // #nosec G103 -- converted in the call itself, as unsafe.Pointer's rules allow
+		return errno
+	}
+	return nil
 }

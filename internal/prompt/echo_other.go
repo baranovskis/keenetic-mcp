@@ -4,4 +4,4 @@ package prompt
 
 import "os"
 
-func echoOff(*os.File) (func(), error) { return nil, ErrNoTerminal }
+func echoOff(*os.File) (func() error, error) { return nil, ErrNoTerminal }

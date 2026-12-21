@@ -20,17 +20,17 @@ var ErrNoTerminal = errors.New("standard input is not a terminal, so the passwor
 type Reader struct {
 	in  *os.File
 	buf *bufio.Reader
-	out io.Writer
 }
 
-func New() *Reader { return &Reader{in: os.Stdin, buf: bufio.NewReader(os.Stdin), out: os.Stderr} }
+// New reads from this process's standard input.
+func New() *Reader { return &Reader{in: os.Stdin, buf: bufio.NewReader(os.Stdin)} }
 
 // Line asks a question, offering def when the answer is empty.
 func (r *Reader) Line(question, def string) (string, error) {
 	if def != "" {
-		fmt.Fprintf(r.out, "%s [%s]: ", question, def)
+		fmt.Fprintf(os.Stderr, "%s [%s]: ", question, def)
 	} else {
-		fmt.Fprintf(r.out, "%s: ", question)
+		fmt.Fprintf(os.Stderr, "%s: ", question)
 	}
 	answer, err := r.readLine()
 	if err != nil {
@@ -58,8 +58,7 @@ func (r *Reader) Hidden(question string) (string, error) {
 	go func() {
 		select {
 		case <-interrupted:
-			restore()
-			fmt.Fprintln(r.out)
+			echoBack(restore)
 			os.Exit(130)
 		case <-done:
 		}
@@ -67,18 +66,26 @@ func (r *Reader) Hidden(question string) (string, error) {
 	defer func() {
 		close(done)
 		signal.Stop(interrupted)
-		restore()
-		fmt.Fprintln(r.out)
+		echoBack(restore)
 	}()
 
-	fmt.Fprintf(r.out, "%s: ", question)
+	fmt.Fprintf(os.Stderr, "%s: ", question)
 	return r.readLine()
 }
 
 func (r *Reader) readLine() (string, error) {
 	line, err := r.buf.ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
+	if err != nil && (!errors.Is(err, io.EOF) || line == "") {
 		return "", err
 	}
 	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// echoBack turns echo on again and ends the hidden line. A terminal left
+// silent would look broken, so a failure is said out loud.
+func echoBack(restore func() error) {
+	fmt.Fprintln(os.Stderr)
+	if err := restore(); err != nil {
+		fmt.Fprintf(os.Stderr, "Could not turn the terminal's echo back on (%v); open a new terminal.\n", err)
+	}
 }

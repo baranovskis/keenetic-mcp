@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -42,13 +43,13 @@ var rciPath = regexp.MustCompile(`^[A-Za-z0-9_-]+(/[A-Za-z0-9_.-]+)*/?(\?[A-Za-z
 func CleanPath(path string) (string, error) {
 	p := strings.TrimLeft(strings.TrimSpace(path), "/")
 	if p == "" {
-		return "", fmt.Errorf("the path is empty; give one such as show/version")
+		return "", errors.New("the path is empty; give one such as show/version")
 	}
 	if !rciPath.MatchString(p) {
 		return "", fmt.Errorf("the path %q may only hold letters, digits, '-', '_', '.' and '/', "+
 			"plus an optional ?key=value query", path)
 	}
-	for _, seg := range strings.Split(strings.SplitN(p, "?", 2)[0], "/") {
+	for seg := range strings.SplitSeq(strings.SplitN(p, "?", 2)[0], "/") {
 		if seg == "." || seg == ".." {
 			return "", fmt.Errorf("the path %q may not contain . or .. segments", path)
 		}
@@ -114,8 +115,7 @@ func parseRCI(res *response, path string) (json.RawMessage, error) {
 	body := bytes.TrimSpace(res.body)
 	if !json.Valid(body) {
 		// A few endpoints, such as show/netfilter, answer in plain text.
-		text, _ := json.Marshal(string(res.body))
-		return text, nil
+		return json.Marshal(string(res.body))
 	}
 	for _, s := range Statuses(body) {
 		if s.Status == "error" {

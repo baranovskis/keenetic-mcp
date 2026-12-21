@@ -147,8 +147,7 @@ func (s *Server) handle(ctx context.Context, tools map[string]*Tool, raw []byte)
 		Params  json.RawMessage `json:"params"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
+		if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 			return failure(nullID, codeInvalidRequest, "expected one JSON-RPC object; batches are not supported")
 		}
 		return failure(nullID, codeParse, "parse error")
@@ -292,7 +291,7 @@ func DecodeArgs(raw json.RawMessage, v any) error {
 	dec.DisallowUnknownFields()
 	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("invalid arguments: %v", err)
+		return fmt.Errorf("invalid arguments: %w", err)
 	}
 	if dec.More() {
 		return errors.New("invalid arguments: more than one JSON value")
