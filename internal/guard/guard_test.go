@@ -3,6 +3,7 @@ package guard
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -44,6 +45,23 @@ func TestRefused(t *testing.T) {
 		`{"ip":{"hotspot":{"parse":"x"}}}`,
 		`{"interface":[{"parse":"x"}]}`,
 		`{"":{"user":"x"}}`,
+		`{"  ":{"ip":{}}}`,
+		`{"/":{"ip":{}}}`,
+		// Words joined in one key, as the router may read them.
+		`{"system reboot":true}`,
+		`{"system/reboot":true}`,
+		`{"ip http":{"port":8080}}`,
+		`{"ip":{"http ssl":{}}}`,
+		`{"no user":"admin"}`,
+		// Invisible characters in keys are refused outright.
+		`{"user\u0000":{"name":"eve"}}`,
+		`{"us\u200ber":{"name":"eve"}}`,
+		`{"ip":{"hotspot\u200b":{}}}`,
+		// In values they may neither hide a word nor glue two together.
+		`{"system":"re\u200bboot"}`,
+		`{"system":"reboot\u0000now"}`,
+		`{"system":"\u2060reboot"}`,
+		`{"ip":"ht\u00adtp"}`,
 	} {
 		err := Check([]any{parse(t, c)})
 		if err == nil {
@@ -51,8 +69,8 @@ func TestRefused(t *testing.T) {
 			continue
 		}
 		var refused *RefusedError
-		if !errors.As(err, &refused) && err.Error() != "refused: a command has an empty key" {
-			t.Errorf("%s: unexpected error type %T: %v", c, err, err)
+		if !errors.As(err, &refused) && !strings.HasPrefix(err.Error(), "refused: ") {
+			t.Errorf("%s: unexpected error %T: %v", c, err, err)
 		}
 	}
 }
@@ -79,9 +97,25 @@ func TestAllowed(t *testing.T) {
 		`{"interface":{"Bridge0":{"description":"user devices"}}}`,
 		`{"system":{"hostname":"Home"}}`,
 		`{"show":{"version":{}}}`,
+		`{"interface":{"GigabitEthernet0/Vlan2":{"up":true}}}`,
+		`{"known":{"host":{"mac":"50:ff:20:00:00:03","name":"👨‍👩‍👧 iPad"}}}`,
 	} {
 		if err := Check([]any{parse(t, c)}); err != nil {
 			t.Errorf("%s should be allowed: %v", c, err)
+		}
+	}
+}
+
+func TestCheckPath(t *testing.T) {
+	for _, bad := range []string{"user", "system/reboot", "SYSTEM/Reboot", "sys/conf/factory-reset", "ip/http",
+		"parse?cmd=x", "components", "opkg/disk", "service/ssh", "no/user"} {
+		if err := CheckPath(bad); err == nil {
+			t.Errorf("CheckPath(%q) should refuse", bad)
+		}
+	}
+	for _, ok := range []string{"show/version", "ip/policy", "interface/Bridge0", "system", "ip/hotspot", "known/host"} {
+		if err := CheckPath(ok); err != nil {
+			t.Errorf("CheckPath(%q): %v", ok, err)
 		}
 	}
 }

@@ -94,7 +94,7 @@ func outcomes(entries []audit.Entry) string {
 
 func TestSecretsAreRedacted(t *testing.T) {
 	e := newEnv(t, false)
-	users := e.mustRun(t, "rci_get", `{"path":"user"}`)
+	users := e.mustRun(t, "rci_get", `{"path":"show/rc/user"}`)
 	if strings.Contains(users, "0123") || strings.Contains(users, "4567") || !strings.Contains(users, "[REDACTED]") {
 		t.Fatalf("password hashes leaked: %s", users)
 	}
@@ -157,6 +157,37 @@ func TestRCIGet(t *testing.T) {
 	}
 	if len(e.entries(t)) != 0 {
 		t.Fatal("reads must not be audited as writes")
+	}
+}
+
+func TestRCIGetStaysOutOfGuardedBranches(t *testing.T) {
+	e := newEnv(t, true) // read-only must stay read-only
+	for _, path := range []string{"user", "system/reboot", "System/Reboot", "sys/conf/factory-reset", "parse?x=1",
+		"ip/http", "components", "opkg/disk"} {
+		_, err := e.run(t, "rci_get", `{"path":"`+path+`"}`)
+		if err == nil || !strings.Contains(err.Error(), "running_config") {
+			t.Errorf("rci_get %s: want a refusal, got %v", path, err)
+		}
+	}
+	if len(e.fake.Reads) != 0 {
+		t.Fatalf("a guarded path reached the router: %v", e.fake.Reads)
+	}
+	e.mustRun(t, "rci_get", `{"path":"show/version"}`)
+	_, _ = e.run(t, "rci_get", `{"path":"ip/hotspot"}`) // the fake has no such node; only the request matters
+	if strings.Join(e.fake.Reads, ",") != "show/version,ip/hotspot" {
+		t.Fatalf("ordinary paths should still be read: %v", e.fake.Reads)
+	}
+}
+
+func TestUnknownWhenTheRouterGivesNoChecksum(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.NoChecksum = true
+	out := e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	if !strings.Contains(out, `"configuration_changed":null`) || !strings.Contains(out, "config_diff") {
+		t.Fatalf("without checksums the change should be unknown, not denied: %s", out)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,sent" {
+		t.Fatalf("audit: %s", got)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 )
 
 // Profile is one router.
@@ -96,6 +97,21 @@ func read() (file, error) {
 		f.Profiles = map[string]Profile{}
 	}
 	return f, nil
+}
+
+// Stamp changes whenever the profiles file is written, as setup and forget
+// do, so a running server can tell that the login it holds may be stale.
+// It is the zero time when there is no file.
+func Stamp() time.Time {
+	p, err := path()
+	if err != nil {
+		return time.Time{}
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return time.Time{}
+	}
+	return info.ModTime()
 }
 
 // Load returns a profile, or ErrNoProfile.

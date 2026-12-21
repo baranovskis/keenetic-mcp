@@ -44,6 +44,10 @@ type Fake struct {
 	Hosts    []map[string]any
 	// Every POST to /auth, and the ones that carried a wrong secret.
 	AuthPosts, BadLogins int
+	// NoChecksum leaves the checksum out of show/last-change.
+	NoChecksum bool
+	// Reads lists every path read with GET under /rci/.
+	Reads []string
 }
 
 type scram struct {
@@ -249,6 +253,7 @@ func reply(w http.ResponseWriter, v any) {
 }
 
 func (f *Fake) read(w http.ResponseWriter, path string) {
+	f.Reads = append(f.Reads, path)
 	var v any
 	switch path {
 	case "show/version":
@@ -256,12 +261,16 @@ func (f *Fake) read(w http.ResponseWriter, path string) {
 	case "show/system":
 		v = map[string]any{"hostname": "Test", "uptime": "100"}
 	case "show/last-change":
-		v = map[string]any{"date": "today", "user": f.Login, "agent": "http/rci", "checksum": Checksum(f.Running)}
+		last := map[string]any{"date": "today", "user": f.Login, "agent": "http/rci"}
+		if !f.NoChecksum {
+			last["checksum"] = Checksum(f.Running)
+		}
+		v = last
 	case "show/ip/hotspot":
 		v = map[string]any{"host": f.Hosts}
 	case "show/interface":
 		v = map[string]any{"Bridge0": map[string]any{"id": "Bridge0", "type": "Bridge", "link": "up", "address": "192.0.2.1", "counters": 5}}
-	case "user":
+	case "user", "show/rc/user":
 		v = map[string]any{"admin": map[string]any{"password": map[string]any{"md5": "0123", "nt": "4567"}, "tag": []any{"cli", "http"}}}
 	case "show/fails":
 		v = map[string]any{"status": []any{map[string]any{"status": "error", "code": "7", "ident": "Core", "message": "nope"}}}

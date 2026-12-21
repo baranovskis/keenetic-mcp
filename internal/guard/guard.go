@@ -10,6 +10,7 @@ package guard
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // Rule is a configuration branch no tool may write.
@@ -53,10 +54,21 @@ func (e *RefusedError) Error() string {
 // reaches a guarded branch.
 //
 // The CLI accepts abbreviations, "sys conf" for "system configuration", and
-// RCI may too, so a key that is a prefix of a guarded word counts as that
-// word. Keys are compared without case, "no" is looked through, since
-// {"no": {"user": ...}} reads as "no user ...", and a string value is read as
-// further words of the command.
+// RCI may too, so a word that is a prefix of a guarded word counts as that
+// word. Words are compared without case, and "no" is looked through, since
+// {"no": {"user": ...}} reads as "no user ...".
+//
+// The rules must hold however the router reads a command, so nothing here
+// relies on it splitting words only where a JSON object nests:
+//   - A key is split on spaces and slashes, so {"system reboot": true} and
+//     {"system/reboot": true} count as the two words they may be read as.
+//   - A key holding an invisible character is refused outright. Keys are
+//     command words, which never need one, and "user\x00" could be read as
+//     "user" by code that stops at the NUL or drops it.
+//   - A string value is read as further words of the command, twice: with
+//     invisible characters dropped and with them taken as word breaks.
+//     Values such as device names may hold them legitimately, an emoji
+//     joiner say, so they are allowed, but cannot hide a word.
 func Check(commands []any) error {
 	for _, c := range commands {
 		if err := walk(c, nil); err != nil {
@@ -66,22 +78,30 @@ func Check(commands []any) error {
 	return nil
 }
 
+// CheckPath refuses a request path, such as "system/reboot", that reaches a
+// guarded branch.
+func CheckPath(path string) error {
+	p, _, _ := strings.Cut(path, "?")
+	if strings.IndexFunc(p, invisible) >= 0 {
+		return fmt.Errorf("refused: the path %q contains an invisible character", p)
+	}
+	_, err := extend(nil, words(strings.ToLower(p), false))
+	return err
+}
+
 func walk(node any, path []string) error {
 	switch t := node.(type) {
 	case map[string]any:
 		for k, child := range t {
-			key := strings.ToLower(strings.TrimSpace(k))
-			if key == "" {
+			if strings.IndexFunc(k, invisible) >= 0 {
+				return fmt.Errorf("refused: the command key %q contains an invisible character", k)
+			}
+			split := words(strings.ToLower(k), false)
+			if len(split) == 0 {
 				return fmt.Errorf("refused: a command has an empty key")
 			}
-			if key == "no" {
-				if err := walk(child, path); err != nil {
-					return err
-				}
-				continue
-			}
-			next := append(path[:len(path):len(path)], key)
-			if err := denied(next); err != nil {
+			next, err := extend(path, split)
+			if err != nil {
 				return err
 			}
 			if err := walk(child, next); err != nil {
@@ -95,15 +115,48 @@ func walk(node any, path []string) error {
 			}
 		}
 	case string:
-		words := strings.Fields(strings.ToLower(t))
-		for i := range words {
-			if err := denied(append(path[:len(path):len(path)], words[:i+1]...)); err != nil {
+		lower := strings.ToLower(t)
+		dropped := strings.Map(func(r rune) rune {
+			if invisible(r) {
+				return -1
+			}
+			return r
+		}, lower)
+		for _, reading := range [][]string{words(dropped, false), words(lower, true)} {
+			if _, err := extend(path, reading); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
 }
+
+// extend adds words to path one at a time, checking the path after each.
+func extend(path, add []string) ([]string, error) {
+	next := path[:len(path):len(path)]
+	for _, w := range add {
+		if w == "no" {
+			continue
+		}
+		next = append(next, w)
+		if err := denied(next); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
+}
+
+// words splits on spaces and slashes, and on invisible characters too when
+// breakOnInvisible is set.
+func words(s string, breakOnInvisible bool) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == '/' || unicode.IsSpace(r) || (breakOnInvisible && invisible(r))
+	})
+}
+
+// invisible is a character that shows nothing: control and format
+// characters such as NUL or a zero-width space, and unassigned or private ones.
+func invisible(r rune) bool { return !unicode.IsGraphic(r) && !unicode.IsSpace(r) }
 
 func denied(path []string) error {
 	for _, rule := range Rules {

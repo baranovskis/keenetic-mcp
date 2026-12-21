@@ -35,7 +35,7 @@ var version = ""
 func main() {
 	args := os.Args[1:]
 	cmd := "serve"
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+	if len(args) > 0 && (!strings.HasPrefix(args[0], "-") || args[0] == "-h" || args[0] == "--help") {
 		cmd, args = args[0], args[1:]
 	}
 	var err error
@@ -142,20 +142,27 @@ func serve(args []string) error {
 // missing setup or an unreachable router becomes a message the model can
 // relay instead of a server that fails to start. Failures are not kept: the
 // next call tries again, after the user has had a chance to fix things.
+//
+// A client is kept until the profiles file changes. Setup stores the new
+// password before it rewrites that file, so the next call after setup logs
+// in with what setup saved, without restarting the server. Short of that the
+// same client stays, and with it the wait it keeps after a refused login.
 func lazyClient(profile string) func(context.Context) (*router.Client, error) {
 	var mu sync.Mutex
 	var client *router.Client
+	var stamp time.Time
 	return func(context.Context) (*router.Client, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if client != nil {
+		now := config.Stamp()
+		if client != nil && now.Equal(stamp) {
 			return client, nil
 		}
 		c, err := newClient(profile)
 		if err != nil {
 			return nil, err
 		}
-		client = c
+		client, stamp = c, now
 		return client, nil
 	}
 }
@@ -265,7 +272,14 @@ func setup(args []string) error {
 		return errors.New("no password given")
 	}
 
-	client, err := router.New(router.Config{Host: *host, Login: *login, Password: password})
+	// Setting up the same router again keeps the scheme it was pinned to, so
+	// a downgrade staged while the password is being changed is refused too.
+	// `forget` drops the pin, for a firmware that really went back to ndw2.
+	pin := ""
+	if old.Host == *host {
+		pin = old.Auth
+	}
+	client, err := router.New(router.Config{Host: *host, Login: *login, Password: password, Scheme: pin})
 	if err != nil {
 		return err
 	}

@@ -117,6 +117,12 @@ interface:
 - `ndns`, `cloud`: KeenDNS and cloud remote management
 - `parse`: raw CLI text, which would get round every rule above
 
+`rci_get` does not request those branches directly as paths either. Read
+their configuration with `running_config`, where secrets are masked.
+
+After you run setup again, for a new password say, a running server picks up
+the change at its next tool call, with no restart needed.
+
 Everything else is allowed. That includes port forwarding, firewall rules and
 Wi-Fi settings, so the MCP client's approval prompt for each `rci_command` is
 the main control. Read the command before you approve it.

@@ -211,7 +211,8 @@ func (c *Client) authenticate(ctx context.Context) error {
 		// Not a login failure, so no cooldown: nothing was sent.
 		return &AuthError{msg: fmt.Sprintf("the router at %s no longer offers the ndw4 login it "+
 			"offered at setup, only the weaker ndw2. That is what a downgrade attack looks like, so "+
-			"the password was not sent. If the firmware really changed, run `keenetic-mcp setup` again",
+			"the password was not sent. If the firmware really changed, the user can run "+
+			"`keenetic-mcp forget` and then `keenetic-mcp setup` to accept ndw2",
 			c.Address())}
 	default:
 		scheme, err = SchemeNDW2, c.loginNDW2(ctx, probe.header)

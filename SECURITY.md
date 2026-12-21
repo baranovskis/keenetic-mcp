@@ -65,7 +65,8 @@ about it, and what it does not cover.
 - **Downgrade pin.** The scheme seen at setup is saved. If a router that
   offered ndw4 later offers only ndw2, the login is refused without sending
   anything. That is what an attacker forcing the weaker scheme would look
-  like. Run setup again if the firmware really changed.
+  like. Running setup again for the same router keeps the pin. If the
+  firmware really went back to ndw2, run `keenetic-mcp forget`, then setup.
 - **Cooldown.** After a refused login, the server waits a minute before trying
   again. The router's brute-force guard locks out an address after repeated
   failures, and the model is told not to retry.
@@ -89,8 +90,16 @@ about it, and what it does not cover.
   components, Entware, reset, reboot, restoring configurations, admin access
   (`ip http`, `ip ssh`, `ip telnet`, `service ...`), KeenDNS, cloud management,
   and raw CLI `parse`. It matches case-insensitively, reads abbreviations as
-  the full word, looks through `no`, and treats string values as further
-  command words. One refused command refuses the whole batch.
+  the full word, and looks through `no`. It does not assume the router splits
+  words only where JSON objects nest: keys are also split on spaces and
+  slashes (`{"system reboot": true}`), and string values are read as further
+  command words. A key with an invisible character (`"user\u0000"`) is
+  refused. In a value, invisible characters can neither hide a word nor join
+  two. One refused command refuses the whole batch.
+- **Reads stay reads.** `rci_get` does not request those branches directly as
+  paths either. A GET is meant to read, but that is the firmware's promise, not
+  something this server can check, and `--read-only` must not depend on it.
+  `running_config` shows their configuration, with secrets masked.
 - **Strict arguments.** At most 20 commands per call, and a reason is
   required. Unknown arguments are refused, not ignored.
 - **Audit first.** Every write is recorded in `audit.log` before it is sent. If

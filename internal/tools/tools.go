@@ -276,7 +276,8 @@ func (d Deps) rciGet() mcp.Tool {
 			"show/associations, show/last-change; anything else for configuration, such as " +
 			"ip/policy or interface/Bridge0), or show, for a show command sent as an object, which " +
 			"is how to read names that contain a slash: {\"interface\":{\"name\":\"WifiMaster0/AccessPoint0\"}}. " +
-			"Ask for narrow paths: show/ip/nat alone is over 100 KB. " + untrusted,
+			"Ask for narrow paths: show/ip/nat alone is over 100 KB. Branches that writes may not " +
+			"touch, such as user or system/reboot, are refused as paths: read them with running_config. " + untrusted,
 		InputSchema: object(map[string]any{
 			"path": prop("string", "Path after /rci/, such as show/version."),
 			"show": prop("object", `A show command as an object, without the outer "show" key.`),
@@ -294,7 +295,21 @@ func (d Deps) rciGet() mcp.Tool {
 				return "", errors.New("give exactly one of path or show")
 			}
 			if in.Path != "" {
-				v, err := d.read(ctx, in.Path)
+				clean, err := router.CleanPath(in.Path)
+				if err != nil {
+					return "", err
+				}
+				// A GET is meant to read, but whether every RCI path only reads is
+				// the firmware's promise, not one this server can check. So the
+				// branches writes may not touch are not requested directly either,
+				// which keeps --read-only read-only; running_config shows their
+				// configuration, with secrets masked.
+				if !strings.HasPrefix(clean, "show/") && guard.CheckPath(clean) != nil {
+					return "", fmt.Errorf("refused: %s is not requested directly, because it is a branch this "+
+						"server never changes and a request there might act rather than read. "+
+						"Use running_config to see its configuration", clean)
+				}
+				v, err := d.read(ctx, clean)
 				if err != nil {
 					return "", err
 				}
@@ -531,10 +546,15 @@ func (d Deps) rciCommand() mcp.Tool {
 			raw, sendErr := c.Post(ctx, body)
 			after, afterErr := c.RunningChecksum(ctx)
 			entry.After = after
-			changed := afterErr == nil && after != before
+			// Without both checksums nothing can be said either way, and calling
+			// it "unchanged" would send the model off to rewrite a good command.
+			known := afterErr == nil && before != "" && after != ""
+			changed := known && after != before
 			switch {
 			case sendErr != nil:
 				entry.Outcome, entry.Error = "failed", sendErr.Error()
+			case !known:
+				entry.Outcome = "sent"
 			case changed:
 				entry.Outcome = "applied"
 			default:
@@ -557,7 +577,7 @@ func (d Deps) rciCommand() mcp.Tool {
 			response, _ := decode(raw)
 			result := map[string]any{"router_messages": messages, "response": redact.Value(response), "saved": false}
 			switch {
-			case afterErr != nil:
+			case !known:
 				result["configuration_changed"] = nil
 				result["note"] = "Sent, but the checksum could not be read to confirm a change: check config_diff."
 			case changed:
