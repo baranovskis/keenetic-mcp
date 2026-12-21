@@ -109,7 +109,10 @@ about it, and what it does not cover.
 - **Nothing permanent without you.** Writes change the running configuration
   only. Saving is a separate tool, meant for after you have seen `config_diff`.
 - **Silent no-ops are reported.** The router accepts unknown settings and does
-  nothing, so each write compares the configuration checksum before and after.
+  nothing, so each write compares the running configuration before and after:
+  its checksum, and its text, because KeeneticOS 5.1.10 moves the checksum
+  only on a save. A change that cannot be seen either way is reported as
+  unknown, never as unchanged.
 - **No save without a backup.** Before every save, the saved configuration is
   copied to a new file under `backups`. If the copy fails, nothing is saved.
   Files are created with `O_EXCL` and mode 0600 in a 0700 folder, so an
@@ -128,11 +131,15 @@ about it, and what it does not cover.
   not from the checksum: KeeneticOS 5.1 keeps the setting outside the
   configuration. Where firmware keeps it in the configuration, it is saved,
   so the tool is refused while other changes are unsaved, or while that
-  cannot be told. "Unsaved" is
-  judged by the checksums and by the configurations' text, because the router
-  changes its own configuration (registering a device that joins, say)
-  without moving the checksum it reports. Turning
-  it off is left to the web interface.
+  cannot be told. "Unsaved" is judged by the checksums and by the
+  configurations' text, because the checksum may move only on a save and the
+  router changes its own configuration (registering a device that joins,
+  say). Turning it off is left to the web interface.
+- **A fail-safe save is confirmed by its own tool.** With the mode on, a save
+  waits for `confirm_changes`, which sends the one request the web interface
+  sends for that, `system configuration fail-safe commit`, built by the
+  server. `rci_command` still refuses it. The tool is told to confirm only
+  after you have checked that what you need still works.
 - **`--read-only` removes the write tools entirely.** They are not just
   disabled: the model never sees them.
 
@@ -146,6 +153,14 @@ about it, and what it does not cover.
 - CI runs govulncheck on every push and pull request, and daily, for each
   operating system the code is built for. golangci-lint with gosec in audit
   mode, nilaway and a dead-code check run on every push and pull request.
+- Releases are built by a workflow on the tagged commit, after every CI gate
+  has passed again there. Each archive gets a signed build-provenance
+  attestation (`gh attestation verify <archive> --repo baranovskis/keenetic-mcp`)
+  and a line in `SHA256SUMS`. Builds are CGO-free, `-trimpath` and without a
+  build ID, with archive timestamps taken from the commit, so anyone can rebuild
+  a release with `make release` and compare. The workflow opens the release as
+  a draft; a person publishes it. The binaries are not code-signed for Windows
+  or macOS.
 
 ## Not covered
 
@@ -155,11 +170,12 @@ about it, and what it does not cover.
   settings are ordinary configuration and are allowed. A forward can expose a
   device to the internet, and a Wi-Fi or LAN change can cut this computer off.
   Unsaved changes are lost on reboot, which is a way back from a bad change.
-  With fail-safe mode on, the router should take that way back by itself when
-  a change leaves it unreachable. Whether its timer watches changes sent
-  through the API, and not only the web interface, is read from the router
-  in each `rci_command` reply, not assumed. The control is the MCP client's
-  approval prompt: read each command before approving it.
+  With fail-safe mode on, the router takes that way back by itself for a saved
+  change that leaves it unreachable: the save is never confirmed, so the
+  router reboots into the configuration saved before. A change that is not
+  saved is not watched; it lasts until a reboot. The control is the MCP
+  client's approval prompt: read each command, and each confirmation, before
+  approving it.
 - **Backups hold secrets.** A backup must be restorable, so it keeps the
   router's Wi-Fi keys, password hashes and private keys unmasked, as the web
   interface's own download does. The model is never sent a backup's contents,
@@ -176,8 +192,9 @@ about it, and what it does not cover.
   KeeneticOS version. The same goes for fail-safe: the command is the one
   Keenetic documents, and its state is read from `show/last-change` in the
   shape seen on KeeneticOS 5.1.3 and 5.1.10. On 5.1.10 the setting is kept
-  outside the configuration file; whether it survives a reboot there is not
-  yet known.
+  outside the configuration file and survived a reboot, and a save waited for
+  confirmation. The confirmation request is the web interface's, read from
+  its code, and is not yet tried on a router.
 
 ## Reporting
 

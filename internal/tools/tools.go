@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -58,7 +59,8 @@ func Instructions(readOnly bool) string {
 - rci_command changes the running configuration only. Nothing is permanent until save_config, and a reboot throws away unsaved changes. After a change, show the user config_diff and save only when they agree. Each save first copies the saved configuration to a backup file on this computer; backup_config makes one on demand. Restoring one is done in the router's web interface.
 - The router answers an unknown field name with success and changes nothing. rci_command reports whether the configuration really changed; when it did not, fix the command instead of repeating it.
 - Some changes are refused by design: accounts and passwords, firmware and components, Entware, remote access (KeenDNS, cloud), admin access (ip http, ssh, telnet), reboot, factory reset. The user makes those in the router's web interface.
-- Before a change that could cut this computer off from the router (Wi-Fi, the LAN, this computer's own device entry), look at fail_safe in config_state. If it is off, offer enable_fail_safe first: the router then undoes a change that leaves it unreachable. Turning fail-safe off is left to the web interface.
+- Before a change that could cut this computer off from the router (Wi-Fi, the LAN, this computer's own device entry), look at fail_safe in config_state. If it is off, offer enable_fail_safe first: the router then undoes a saved change that leaves it unreachable. Turning fail-safe off is left to the web interface.
+- With fail-safe on, every save waits for confirm_changes. When save_config says so, ask the user to check that everything they need still works, then call confirm_changes before the timer runs out; otherwise the router reboots into the configuration saved before, which also undoes the save.
 `)
 	return b.String()
 }
@@ -70,7 +72,7 @@ func All(d Deps) []mcp.Tool {
 		d.rciGet(), d.runningConfig(), d.configState(), d.configDiff(),
 	}
 	if !d.ReadOnly {
-		tools = append(tools, d.rciCommand(), d.saveConfig(), d.enableFailSafe(), d.backupConfig())
+		tools = append(tools, d.rciCommand(), d.saveConfig(), d.confirmChanges(), d.enableFailSafe(), d.backupConfig())
 	}
 	return tools
 }
@@ -408,8 +410,9 @@ func (d Deps) configState() mcp.Tool {
 		Name: "config_state", Title: "Whether changes are saved",
 		Description: "When the configuration last changed, by whom, and whether the running " +
 			"configuration differs from the saved one, judged by their checksums and their text (the " +
-			"router changes its configuration itself without moving the checksum). Also the router's " +
-			"fail-safe mode: whether it is on, and whether its timer is watching a change.",
+			"checksum may move only on a save, and the router changes its configuration itself). Also the " +
+			"router's fail-safe mode: whether it is on, and whether a save is waiting for confirm_changes " +
+			"and for how many seconds more.",
 		ReadOnly: true, Idempotent: true,
 		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
 			if err := noArgs(args); err != nil {
@@ -550,6 +553,9 @@ func (d Deps) rciCommand() mcp.Tool {
 			if err != nil {
 				return "", err
 			}
+			// The text decides whether anything changed: the checksum may move
+			// only on a save. Without the text, only a moved checksum tells.
+			textBefore, textBeforeErr := c.Text(ctx, router.RunningConfig)
 			entry.Before, entry.Outcome = before, "attempt"
 			if err := d.record(entry); err != nil {
 				return "", fmt.Errorf("not sent, because the change could not be recorded: %w", err)
@@ -563,10 +569,9 @@ func (d Deps) rciCommand() mcp.Tool {
 			last, afterErr := c.LastChange(ctx)
 			after := last.Checksum
 			entry.After = after
-			// Without both checksums nothing can be said either way, and calling
-			// it "unchanged" would send the model off to rewrite a good command.
-			known := afterErr == nil && before != "" && after != ""
-			changed := known && after != before
+			changed, known := compareRunning(before, after, afterErr, textBefore, textBeforeErr, func() (string, error) {
+				return c.Text(ctx, router.RunningConfig)
+			})
 			switch {
 			case sendErr != nil:
 				entry.Outcome, entry.Error = "failed", sendErr.Error()
@@ -598,7 +603,7 @@ func (d Deps) rciCommand() mcp.Tool {
 			switch {
 			case !known:
 				result["configuration_changed"] = nil
-				note = "Sent, but the checksum could not be read to confirm a change: check config_diff."
+				note = "Sent, but the running configuration could not be read to confirm a change: check config_diff."
 			case changed:
 				result["configuration_changed"] = true
 				note = "Applied to the running configuration only. Show the user config_diff, " +
@@ -619,11 +624,32 @@ func (d Deps) rciCommand() mcp.Tool {
 	}
 }
 
+// compareRunning says whether a command changed the running configuration,
+// and whether that is known at all. A moved checksum is a change. A checksum
+// that did not move is not proof of none, because the router may move it only
+// on a save, so then the text decides. Calling a change that cannot be seen
+// "unchanged" would send the model off to rewrite a good command.
+func compareRunning(before, after string, afterErr error, textBefore string, textBeforeErr error, textAfter func() (string, error)) (changed, known bool) {
+	if afterErr == nil && before != "" && after != "" && after != before {
+		return true, true
+	}
+	if textBeforeErr != nil {
+		return false, false
+	}
+	text, err := textAfter()
+	if err != nil {
+		return false, false
+	}
+	return !slices.Equal(textdiff.Lines(textBefore), textdiff.Lines(text)), true
+}
+
 func (d Deps) saveConfig() mcp.Tool {
 	return mcp.Tool{
 		Name: "save_config", Title: "Save the running configuration",
 		Description: "Makes the running configuration permanent, so it survives a reboot, and waits " +
-			"until the router confirms. Only after the user has seen config_diff and agreed.",
+			"until the router confirms. Only after the user has seen config_diff and agreed. With fail-safe " +
+			"mode on, the save then waits for confirm_changes: without it, the router reboots into the " +
+			"configuration saved before once the timer runs out.",
 		Idempotent: true,
 		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
 			if err := noArgs(args); err != nil {
@@ -638,7 +664,11 @@ func (d Deps) saveConfig() mcp.Tool {
 				return "", err
 			}
 			if before.Unsaved != nil && !*before.Unsaved {
-				return "Nothing to save: the running configuration already matches the saved one.", nil
+				msg := "Nothing to save: the running configuration already matches the saved one."
+				if fs := before.FailSafe; fs != nil && fs.TimerRunning {
+					msg += " " + awaitingNote(*fs)
+				}
+				return msg, nil
 			}
 			entry := audit.Entry{Tool: "save_config", Outcome: "attempt", Before: before.RunningChecksum}
 			if err := d.record(entry); err != nil {
@@ -657,6 +687,13 @@ func (d Deps) saveConfig() mcp.Tool {
 				note = "The router accepted the save, but the saved checksum has not caught up yet. Check config_state in a moment."
 			}
 			result := map[string]any{"saved": saved, "state": st, "note": note, "backup": path}
+			if fs := st.FailSafe; fs != nil && fs.TimerRunning {
+				note = "Saved, but not for good yet. " + awaitingNote(*fs)
+				if before.FailSafe != nil && before.FailSafe.TimerRunning {
+					note += " The timer was already running for an earlier save, and this save did not restart it."
+				}
+				result["awaiting_confirmation"], result["note"] = true, note
+			}
 			if err := d.recordOutcome(entry); err != nil {
 				result["audit_log"] = err.Error()
 			}
@@ -740,18 +777,91 @@ func routerMessages(raw json.RawMessage) []string {
 }
 
 // failSafeNote says what the router's fail-safe will do about a change just
-// made, from what the router reports rather than from what Keenetic documents.
+// made, from what KeeneticOS 5.1.10 was seen to do rather than from what
+// Keenetic documents: the mode watches saves, not changes.
 func failSafeNote(fs router.FailSafe) string {
 	switch {
 	case !fs.On:
-		return "Fail-safe mode is off: nothing undoes this change by itself until a reboot (enable_fail_safe turns it on)."
+		return "Fail-safe mode is off: once saved, nothing undoes this change by itself (enable_fail_safe turns it on)."
 	case fs.TimerRunning:
-		return fmt.Sprintf("Fail-safe is watching this change, %d seconds left: if the router decides it was "+
-			"cut off from management, it reboots into the saved configuration and the change is lost. "+
-			"save_config keeps the change and stops the timer.", fs.SecondsLeft)
+		return awaitingNote(fs) + " That reboot throws this change away too, unless it is saved and confirmed first."
 	default:
-		return "Fail-safe mode is on, but the router does not report its timer running for this change, " +
-			"so fail-safe will not undo it."
+		return "Fail-safe mode is on. It watches saves, not changes: after save_config the router waits for " +
+			"confirm_changes, and reboots into the configuration saved before if none comes in time. So this " +
+			"change, once saved, is undone if it cuts this computer off."
+	}
+}
+
+// awaitingNote tells the model what a save waiting for fail-safe confirmation
+// needs, and by when.
+func awaitingNote(fs router.FailSafe) string {
+	return fmt.Sprintf("Fail-safe is waiting for the last save to be confirmed, %d seconds left: when the timer "+
+		"runs out without confirm_changes, the router reboots into the configuration saved before it. Ask the "+
+		"user to check that everything they need still works, then call confirm_changes. To undo the save "+
+		"instead, let the timer run out.", fs.SecondsLeft)
+}
+
+func (d Deps) confirmChanges() mcp.Tool {
+	return mcp.Tool{
+		Name: "confirm_changes", Title: "Confirm a save for fail-safe",
+		Description: "With fail-safe mode on, a save waits for this confirmation: without it, the router reboots " +
+			"into the configuration saved before once the timer runs out. Confirming keeps the save and stops " +
+			"the timer. Only after the user has checked that everything they need still works: that this " +
+			"computer still reaches the router proves only that. config_state shows whether a save is waiting.",
+		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
+			if err := noArgs(args); err != nil {
+				return "", err
+			}
+			c, err := d.Client(ctx)
+			if err != nil {
+				return "", err
+			}
+			before, err := c.ConfigState(ctx)
+			if err != nil {
+				return "", err
+			}
+			switch fs := before.FailSafe; {
+			case fs == nil:
+				return "", errors.New("this firmware does not report fail-safe mode, so there is nothing to confirm here. " +
+					"If the web interface shows a fail-safe prompt, confirm it there")
+			case !fs.TimerRunning:
+				return "Nothing to confirm: no save is waiting for fail-safe confirmation.", nil
+			}
+			command := router.CommitCommand()
+			entry := audit.Entry{Tool: "confirm_changes", Outcome: "attempt", Before: before.RunningChecksum, Commands: redactedCopy([]any{command})}
+			if err := d.record(entry); err != nil {
+				return "", fmt.Errorf("not sent, because the confirmation could not be recorded: %w", err)
+			}
+			raw, err := c.Post(ctx, command)
+			if err != nil {
+				entry.Outcome, entry.Error = "failed", err.Error()
+				return "", errors.Join(err, d.recordOutcome(entry))
+			}
+			result := map[string]any{"router_messages": routerMessages(raw)}
+			after, err := c.ConfigState(ctx)
+			entry.After = after.RunningChecksum
+			switch {
+			case err != nil || after.FailSafe == nil:
+				entry.Outcome = "sent"
+				result["confirmed"] = nil
+				result["note"] = "Sent, but the router's fail-safe state could not be read back. Check config_state " +
+					"now: if the timer still runs, confirm in the router's web interface before it runs out."
+			case after.FailSafe.TimerRunning:
+				entry.Outcome = "not-confirmed"
+				result["confirmed"], result["fail_safe"] = false, after.FailSafe
+				result["note"] = fmt.Sprintf("The router accepted the command, but the timer still runs, %d seconds "+
+					"left. Ask the user to confirm in the router's web interface before it runs out, or the router "+
+					"reboots into the configuration saved before.", after.FailSafe.SecondsLeft)
+			default:
+				entry.Outcome = "confirmed"
+				result["confirmed"], result["fail_safe"] = true, after.FailSafe
+				result["note"] = "Confirmed: the router keeps the save, and the fail-safe timer has stopped."
+			}
+			if err := d.recordOutcome(entry); err != nil {
+				result["audit_log"] = err.Error()
+			}
+			return d.out(result)
+		},
 	}
 }
 
@@ -759,16 +869,16 @@ func (d Deps) enableFailSafe() mcp.Tool {
 	return mcp.Tool{
 		Name: "enable_fail_safe", Title: "Turn on fail-safe mode",
 		Description: "Turns on the router's fail-safe mode, and saves the setting if the router keeps it in its " +
-			"configuration (KeeneticOS 5.1 keeps it outside). While it is on, a change " +
-			"that cuts the router off from every management session is undone: when the timer runs out, the " +
-			"router reboots into the saved configuration. Offer it before a change that could cut this " +
+			"configuration (KeeneticOS 5.1 keeps it outside). While it is on, every save waits for " +
+			"confirm_changes: if that does not come before the timer runs out, the router reboots into the " +
+			"configuration saved before. So a saved change that cuts this computer off is undone, since " +
+			"nothing can reach the router to confirm it. Offer it before a change that could cut this " +
 			"computer off. Refused while there are unsaved changes, so that nothing else is saved with it. " +
-			"Keenetic documents the timer for changes made in its web interface; whether it watches a change " +
-			"sent by rci_command shows in that tool's reply. Turning the mode off is left to the web interface.",
+			"Turning the mode off is left to the web interface.",
 		InputSchema: object(map[string]any{
 			"seconds": map[string]any{
 				"type": "integer", "minimum": router.FailSafeMinSeconds, "maximum": router.FailSafeMaxSeconds,
-				"description": fmt.Sprintf("How long the router waits before rolling back. Default %d, as the web interface sets it.",
+				"description": fmt.Sprintf("How long the router waits for confirm_changes after a save before rolling back. Default %d, as the web interface sets it.",
 					router.FailSafeDefaultSeconds),
 			},
 		}),
@@ -846,7 +956,12 @@ func (d Deps) enableFailSafe() mcp.Tool {
 				}
 				entry.After, entry.Outcome = st.RunningChecksum, "saved"
 				result["saved"], result["fail_safe"] = saved, st.FailSafe
-				result["note"] = fmt.Sprintf("Fail-safe mode is on with a %d-second timer, and saved.", in.Seconds)
+				note := fmt.Sprintf("Fail-safe mode is on with a %d-second timer, and saved.", in.Seconds)
+				if fs := st.FailSafe; fs != nil && fs.TimerRunning {
+					note += " " + awaitingNote(*fs)
+					result["awaiting_confirmation"] = true
+				}
+				result["note"] = note
 				if !saved {
 					entry.Outcome = "not-saved"
 					result["note"] = "On, but the save has not shown in the saved configuration yet: check config_state " +
@@ -859,8 +974,8 @@ func (d Deps) enableFailSafe() mcp.Tool {
 			default:
 				entry.Outcome = "on"
 				result["note"] = fmt.Sprintf("Fail-safe mode is on with a %d-second timer. The router keeps the setting "+
-					"outside its configuration, so there was nothing to save. Whether it lasts through a reboot is not "+
-					"known: check General system settings in the web interface after the next one.", in.Seconds)
+					"outside its configuration, so there was nothing to save; on KeeneticOS 5.1.10 it stayed on through "+
+					"a reboot. From now on every save waits for confirm_changes.", in.Seconds)
 			}
 			if err := d.recordOutcome(entry); err != nil {
 				result["audit_log"] = err.Error()

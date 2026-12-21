@@ -16,7 +16,7 @@ DEADCODE_VERSION      ?= v0.54.0
 LINT_GOOS ?= linux windows darwin freebsd
 
 .PHONY: all analyzers govulncheck-tool build test fmt-check vet lint nilaway \
-        deadcode vulncheck tidy-check t0 verify
+        deadcode vulncheck tidy-check t0 verify release
 
 all: build vet lint test ## Default: build + static gates + tests
 
@@ -76,3 +76,7 @@ tidy-check: ## go.mod and go.sum are tidy
 t0: fmt-check tidy-check vet lint nilaway deadcode test ## Fast lane: fmt, tidy, vet, lint, nilaway, dead code, tests
 
 verify: t0 vulncheck ## Everything CI enforces
+
+release: ## Release archives and SHA256SUMS into dist/, as the release workflow builds them (VERSION=v1.2.3)
+	@test -n "$(VERSION)" || { echo "usage: make release VERSION=v1.2.3"; exit 2; }
+	sh tools/release/build.sh "$(VERSION)"

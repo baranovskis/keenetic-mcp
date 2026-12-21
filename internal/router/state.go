@@ -29,17 +29,21 @@ type ConfigState struct {
 }
 
 // FailSafe is the router's fail-safe watchdog, as show/last-change reports it.
-// It is off by default. Once on, a change that cuts the router off from every
-// management session is undone when its timer runs out: the router reboots
-// into the saved configuration.
+// It is off by default. Once on, it watches saves, not changes: each save
+// waits for a confirmation (CommitCommand), and when the timer runs out
+// without one the router reboots into the configuration saved before. So a
+// change that cuts every management session off is undone once it is saved,
+// because nobody can reach the router to confirm it. Seen on KeeneticOS
+// 5.1.10, and the same in its web interface, which saves every change.
 type FailSafe struct {
 	// On means the router names an action for the timer, "reboot" once the
 	// mode is on. An empty action means the mode is off.
 	On     bool   `json:"on"`
 	Action string `json:"action,omitempty"`
-	// TimerRunning is the router's "unsaved" flag: a change is being watched.
-	// It says nothing about whether the configuration is saved; ConfigState
-	// does.
+	// TimerRunning is the router's "unsaved" flag: a save is waiting for
+	// confirmation, and SecondsLeft runs down to the reboot. It says nothing
+	// about the running configuration; ConfigState does. A second save while
+	// the timer runs does not restart it.
 	TimerRunning bool `json:"timer_running"`
 	SecondsLeft  int  `json:"seconds_left,omitempty"`
 	// Passed on as the router reports them; their meaning is not documented.
@@ -65,7 +69,17 @@ func FailSafeCommand(seconds int) (map[string]any, error) {
 	return map[string]any{"parse": fmt.Sprintf("system configuration fail-safe timer reboot %d", seconds)}, nil
 }
 
-// SaveCommand writes the running configuration to the saved one.
+// CommitCommand confirms the save fail-safe is waiting on, so the router keeps
+// it and stops the timer. It is the request the web interface sends for its
+// confirm button (system configuration fail-safe commit).
+func CommitCommand() map[string]any {
+	return map[string]any{"system": map[string]any{"configuration": map[string]any{
+		"fail-safe": map[string]any{"commit": map[string]any{}},
+	}}}
+}
+
+// SaveCommand writes the running configuration to the saved one. With
+// fail-safe on, the save then waits for CommitCommand.
 func SaveCommand() map[string]any {
 	return map[string]any{"system": map[string]any{"configuration": map[string]any{"save": map[string]any{}}}}
 }
@@ -90,7 +104,9 @@ func SavedChecksum(text string) string {
 	return ""
 }
 
-// RunningChecksum moves whenever the running configuration changes.
+// RunningChecksum is the checksum show/last-change reports. On some firmware
+// it moves with every change; on KeeneticOS 5.1.10 it moves only on a save.
+// So a checksum that did not move proves nothing: compare the text.
 func (c *Client) RunningChecksum(ctx context.Context) (string, error) {
 	last, err := c.LastChange(ctx)
 	return last.Checksum, err
@@ -137,9 +153,9 @@ func seconds(v any) int {
 // ConfigState compares the running checksum with the one in the saved file.
 //
 // show/last-change also carries a fail-safe "unsaved" flag that reads like
-// the answer and is not: it follows the fail-safe rollback timer. On
+// the answer and is not: it says a save waits for fail-safe confirmation. On
 // KeeneticOS 5.1.1 it stayed false while the saved file still held the old
-// configuration, so the checksums are the only signal trusted here.
+// configuration, so it is not used here.
 func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 	last, err := c.LastChange(ctx)
 	if err != nil {
@@ -157,10 +173,10 @@ func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 		st.Unsaved = new(true)
 		return st, nil
 	}
-	// Equal checksums are not enough. The router changes its own running
-	// configuration, registering a device that joins the network for one,
-	// without moving the checksum show/last-change reports. So the text
-	// decides, compared as config_diff compares it.
+	// Equal checksums are not enough. The checksum show/last-change reports
+	// may move only on a save, and the router changes its own running
+	// configuration, registering a device that joins the network for one.
+	// So the text decides, compared as config_diff compares it.
 	running, runningErr := c.Text(ctx, RunningConfig)
 	if err := errors.Join(savedErr, runningErr); err != nil {
 		// Unknown is an answer here, not a failure: say why, and guess nothing.
@@ -174,8 +190,9 @@ func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 		st.Note = "A checksum could not be read, but the running configuration's text differs from the " +
 			"saved one. config_diff shows how."
 	case differs:
-		st.Note = "The checksums agree, but the running configuration's text differs from the saved one: " +
-			"the router changed it itself, by registering a device for example. config_diff shows how."
+		st.Note = "The checksums agree, but the running configuration's text differs from the saved one. The " +
+			"router may move its checksum only on a save, and it also changes the configuration itself, by " +
+			"registering a device for example. config_diff shows how."
 	}
 	return st, nil
 }

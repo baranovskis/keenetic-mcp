@@ -72,11 +72,23 @@ type Fake struct {
 	FailSafeInConfig bool
 	// FailSafeNeverOn accepts the fail-safe command but leaves the mode off.
 	FailSafeNeverOn bool
-	// FailSafeIgnoresRCI keeps the timer from watching changes sent over
-	// RCI, should the real router watch only its web interface.
-	FailSafeIgnoresRCI bool
-	// failSafeLeft is the running timer; 0 when nothing is watched.
+	// SumOnSave reports the checksum of the configuration as it was last
+	// saved, as KeeneticOS 5.1.10 does: its checksum moves only on a save.
+	SumOnSave bool
+	// failSafeLeft is the running timer, started by a save with the mode
+	// on, as on KeeneticOS 5.1.10; 0 when no save waits for a commit.
 	failSafeLeft int
+	// Commits counts fail-safe commits that confirmed a waiting save.
+	Commits int
+	// CommitIgnored accepts the commit but leaves the timer running.
+	CommitIgnored bool
+}
+
+// FailSafeLeft is the fail-safe timer's seconds left, 0 when it is not running.
+func (f *Fake) FailSafeLeft() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failSafeLeft
 }
 
 // The one CLI line the fake accepts through parse.
@@ -299,7 +311,11 @@ func (f *Fake) read(w http.ResponseWriter, path string) {
 		v = map[string]any{"hostname": "Test", "uptime": "100"}
 	case "show/last-change":
 		last := map[string]any{"date": "today", "user": f.Login, "agent": "http/rci"}
-		if !f.NoChecksum {
+		switch {
+		case f.NoChecksum:
+		case f.SumOnSave:
+			last["checksum"] = Checksum(f.Saved)
+		default:
 			last["checksum"] = Checksum(f.Running)
 		}
 		if !f.NoFailSafe {
@@ -329,7 +345,8 @@ func (f *Fake) read(w http.ResponseWriter, path string) {
 }
 
 // command applies a POST. Anything holding "bogus" is a silent no-op, as the
-// real router treats an unknown field; saving copies running to saved.
+// real router treats an unknown field; saving copies running to saved, and
+// with fail-safe on starts its timer, which only a commit stops.
 func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	f.Commands = append(f.Commands, json.RawMessage(body))
@@ -337,10 +354,24 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case strings.HasPrefix(text, `{"parse"`):
 		f.parse(w, body)
+	case strings.Contains(text, `"commit"`):
+		if f.failSafeLeft == 0 {
+			_, _ = io.WriteString(w, `{"system":{"configuration":{"fail-safe":{"commit":{"status":[{"status":"message","message":"Ignored a fail-safe commit: no pending changes."}]}}}}}`)
+			return
+		}
+		if !f.CommitIgnored {
+			f.failSafeLeft = 0
+			f.Commits++
+		}
+		_, _ = io.WriteString(w, `{"system":{"configuration":{"fail-safe":{"commit":{"status":[{"status":"message","message":"Committed fail-safe changes."}]}}}}}`)
 	case strings.Contains(text, `"save"`):
 		f.Running, f.RouterAdded = slices.Concat(f.Running, f.RouterAdded), nil
 		f.Saved = append([]string(nil), f.Running...)
-		f.failSafeLeft = 0
+		// The mode watches saves: the first one starts the timer, and a
+		// second one while it runs leaves it as it is.
+		if f.FailSafe > 0 && !f.FailSafeNeverOn && f.failSafeLeft == 0 {
+			f.failSafeLeft = f.FailSafe
+		}
 		_, _ = io.WriteString(w, `{"status":[{"status":"message","message":"saving (http/rci)."}]}`)
 	case strings.Contains(text, `"bogus"`), strings.HasPrefix(text, `{"show"`):
 		_, _ = io.WriteString(w, `{}`)
@@ -348,9 +379,6 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"ip":{"status":[{"status":"error","code":"1","ident":"Test","message":"unable to apply"}]}}`)
 	default:
 		f.Running = append(f.Running[:len(f.Running)-1], "    applied "+text, "!")
-		if f.FailSafe > 0 && !f.FailSafeIgnoresRCI {
-			f.failSafeLeft = f.FailSafe
-		}
 		_, _ = io.WriteString(w, `{"status":[{"status":"message","message":"applied."}]}`)
 	}
 }

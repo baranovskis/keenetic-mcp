@@ -189,11 +189,18 @@ func TestRCIGetStaysOutOfGuardedBranches(t *testing.T) {
 func TestUnknownWhenTheRouterGivesNoChecksum(t *testing.T) {
 	e := newEnv(t, false)
 	e.fake.NoChecksum = true
-	out := e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
-	if !strings.Contains(out, `"configuration_changed":null`) || !strings.Contains(out, "config_diff") {
-		t.Fatalf("without checksums the change should be unknown, not denied: %s", out)
+	const change = `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`
+	// The text still shows the change.
+	if out := e.mustRun(t, "rci_command", change); !strings.Contains(out, `"configuration_changed":true`) {
+		t.Fatalf("without a checksum the text should show the change: %s", out)
 	}
-	if got := outcomes(e.entries(t)); got != "attempt,sent" {
+	// Without the text as well, nothing can be told.
+	e.fake.NoRunningText = true
+	out := e.mustRun(t, "rci_command", change)
+	if !strings.Contains(out, `"configuration_changed":null`) || !strings.Contains(out, "config_diff") {
+		t.Fatalf("without checksum or text the change should be unknown, not denied: %s", out)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,applied,attempt,sent" {
 		t.Fatalf("audit: %s", got)
 	}
 }
@@ -360,12 +367,12 @@ func TestReadOnlyHasNoWriteTools(t *testing.T) {
 	if _, ok := e.tools["rci_command"]; ok {
 		t.Fatal("rci_command in read-only mode")
 	}
-	for _, name := range []string{"save_config", "enable_fail_safe", "backup_config"} {
+	for _, name := range []string{"save_config", "confirm_changes", "enable_fail_safe", "backup_config"} {
 		if _, ok := e.tools[name]; ok {
 			t.Fatalf("%s in read-only mode", name)
 		}
 	}
-	for _, name := range []string{"rci_command", "enable_fail_safe"} {
+	for _, name := range []string{"rci_command", "enable_fail_safe", "confirm_changes"} {
 		if strings.Contains(tools.Instructions(true), name) {
 			t.Fatalf("read-only instructions mention %s", name)
 		}
@@ -457,6 +464,10 @@ func TestEnableFailSafeSavesItWhenItIsConfiguration(t *testing.T) {
 	if !strings.Contains(out, `"saved":true`) || !strings.Contains(out, "300-second timer, and saved") {
 		t.Fatalf("want fail-safe on and saved: %s", out)
 	}
+	// With the mode on, that save waits for a confirmation too.
+	if !strings.Contains(out, `"awaiting_confirmation":true`) || !strings.Contains(out, "confirm_changes") {
+		t.Fatalf("the save should wait for confirm_changes: %s", out)
+	}
 	if !slices.Equal(e.fake.Saved, e.fake.Running) || !slices.ContainsFunc(e.fake.Saved, func(l string) bool {
 		return strings.Contains(l, "fail-safe timer reboot 300")
 	}) {
@@ -522,16 +533,21 @@ func TestRCICommandReportsFailSafe(t *testing.T) {
 	const change = `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`
 	for _, tc := range []struct {
 		name  string
-		setup func(*routertest.Fake)
+		setup func(*testing.T, *env)
 		want  string
 	}{
-		{"off", func(*routertest.Fake) {}, "Fail-safe mode is off"},
-		{"watching", func(f *routertest.Fake) { f.FailSafe = 180 }, "180 seconds left"},
-		{"not watching", func(f *routertest.Fake) { f.FailSafe = 180; f.FailSafeIgnoresRCI = true }, "will not undo it"},
+		{"off", func(*testing.T, *env) {}, "Fail-safe mode is off"},
+		{"on", func(_ *testing.T, e *env) { e.fake.FailSafe = 180 }, "watches saves, not changes"},
+		{"a save waiting", func(t *testing.T, e *env) {
+			t.Helper()
+			e.fake.FailSafe = 180
+			e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.54"}}],"reason":"dns"}`)
+			e.mustRun(t, "save_config", `{}`)
+		}, "180 seconds left: when the timer runs out without confirm_changes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, false)
-			tc.setup(e.fake)
+			tc.setup(t, e)
 			if out := e.mustRun(t, "rci_command", change); !strings.Contains(out, tc.want) || !strings.Contains(out, `"fail_safe"`) {
 				t.Fatalf("want %q: %s", tc.want, out)
 			}
@@ -544,15 +560,85 @@ func TestRCICommandReportsFailSafe(t *testing.T) {
 			t.Fatalf("firmware without fail-safe should get no fail-safe note: %s", out)
 		}
 	})
-	t.Run("saving stops the timer", func(t *testing.T) {
-		e := newEnv(t, false)
-		e.fake.FailSafe = 180
-		e.mustRun(t, "rci_command", change)
-		e.mustRun(t, "save_config", `{}`)
-		if state := e.mustRun(t, "config_state", `{}`); !strings.Contains(state, `"timer_running":false`) {
-			t.Fatalf("the timer should stop once saved: %s", state)
-		}
-	})
+}
+
+// KeeneticOS 5.1.10 moves its checksum only on a save, so a change that
+// worked leaves it where it was: the text has to tell.
+func TestRCICommandSeesAChangeTheChecksumMisses(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.SumOnSave = true
+	out := e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	if !strings.Contains(out, `"configuration_changed":true`) || strings.Contains(out, "shaped wrong") {
+		t.Fatalf("a change the checksum does not show should still be reported: %s", out)
+	}
+	if out := e.mustRun(t, "rci_command", `{"commands":[{"bogus":{"setting":1}}],"reason":"try"}`); !strings.Contains(out, `"configuration_changed":false`) {
+		t.Fatalf("a no-op should still be one: %s", out)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,applied,attempt,unchanged" {
+		t.Fatalf("audit: %s", got)
+	}
+}
+
+// With fail-safe on, a save starts the timer, a second save leaves it running,
+// and only confirm_changes stops it, as on KeeneticOS 5.1.10.
+func TestSaveWaitsForConfirmation(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.FailSafe = 180
+	e.fake.SumOnSave = true
+	if out := e.mustRun(t, "confirm_changes", `{}`); !strings.HasPrefix(out, "Nothing to confirm") {
+		t.Fatalf("nothing waits yet: %s", out)
+	}
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	out := e.mustRun(t, "save_config", `{}`)
+	if !strings.Contains(out, `"saved":true`) || !strings.Contains(out, `"awaiting_confirmation":true`) ||
+		!strings.Contains(out, "180 seconds left") || !strings.Contains(out, "confirm_changes") {
+		t.Fatalf("the save should wait for confirmation: %s", out)
+	}
+	if e.fake.FailSafeLeft() != 180 {
+		t.Fatalf("the timer should run: %d", e.fake.FailSafeLeft())
+	}
+	if out := e.mustRun(t, "save_config", `{}`); !strings.HasPrefix(out, "Nothing to save") || !strings.Contains(out, "confirm_changes") {
+		t.Fatalf("nothing to save, but the save still waits: %s", out)
+	}
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.54"}}],"reason":"dns"}`)
+	if out := e.mustRun(t, "save_config", `{}`); !strings.Contains(out, "did not restart it") {
+		t.Fatalf("a second save should say the timer runs on: %s", out)
+	}
+	out = e.mustRun(t, "confirm_changes", `{}`)
+	if !strings.Contains(out, `"confirmed":true`) || e.fake.Commits != 1 || e.fake.FailSafeLeft() != 0 {
+		t.Fatalf("confirm should stop the timer: %s", out)
+	}
+	if state := e.mustRun(t, "config_state", `{}`); !strings.Contains(state, `"timer_running":false`) {
+		t.Fatalf("the timer should be stopped: %s", state)
+	}
+	last := string(e.fake.Commands[len(e.fake.Commands)-1])
+	if last != `{"system":{"configuration":{"fail-safe":{"commit":{}}}}}` {
+		t.Fatalf("commit sent as %s", last)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,applied,attempt,saved,attempt,applied,attempt,saved,attempt,confirmed" {
+		t.Fatalf("audit: %s", got)
+	}
+}
+
+func TestConfirmSaysWhenTheTimerStillRuns(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.FailSafe = 180
+	e.fake.CommitIgnored = true
+	e.mustRun(t, "rci_command", `{"commands":[{"ip":{"name-server":"192.0.2.53"}}],"reason":"dns"}`)
+	e.mustRun(t, "save_config", `{}`)
+	if out := e.mustRun(t, "confirm_changes", `{}`); !strings.Contains(out, `"confirmed":false`) || !strings.Contains(out, "web interface") {
+		t.Fatalf("want the timer reported as still running: %s", out)
+	}
+	if got := outcomes(e.entries(t)); !strings.HasSuffix(got, "attempt,not-confirmed") {
+		t.Fatalf("audit: %s", got)
+	}
+	e.fake.NoFailSafe = true
+	if _, err := e.run(t, "confirm_changes", `{}`); err == nil || !strings.Contains(err.Error(), "does not report fail-safe") {
+		t.Fatalf("without fail-safe there is nothing to confirm, got %v", err)
+	}
+	if _, err := e.run(t, "confirm_changes", `{"now":true}`); err == nil {
+		t.Fatal("confirm_changes takes no arguments")
+	}
 }
 
 // backups lists the profile's backup files, oldest first.
@@ -666,7 +752,7 @@ func TestConfigStateSeesChangesTheRouterMadeItself(t *testing.T) {
 	}
 	e.fake.RouterAdded = deviceJoined
 	out := e.mustRun(t, "config_state", `{}`)
-	if !strings.Contains(out, `"unsaved_changes":true`) || !strings.Contains(out, "the router changed it itself") {
+	if !strings.Contains(out, `"unsaved_changes":true`) || !strings.Contains(out, "changes the configuration itself") {
 		t.Fatalf("want the router's own change reported as unsaved, with why: %s", out)
 	}
 	if diff := e.mustRun(t, "config_diff", `{}`); !strings.Contains(diff, deviceJoined[0]) {

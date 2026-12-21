@@ -9,13 +9,14 @@ local API, with limits that hold even when the assistant gets something wrong.
 
 ## What you can ask
 
-- "Which devices are online right now?"
+- "What's on my network right now? Anything I don't recognise?"
 - "Is the internet down, or is it just my laptop?"
-- "Block the device called kids-tablet until I say otherwise."
-- "Name the device with MAC 50:ff:20:00:00:02 'living room TV'."
+- "Cut the kids' tablet off the internet until I say otherwise."
+- "The new smart plug shows up without a name. Call it 'Kitchen plug'."
+- "Which devices haven't been seen for months? Forget them."
+- "Forward port 443 to my home server."
+- "Switch the guest Wi-Fi off, but turn on fail-safe mode first."
 - "What has changed since the configuration was last saved?"
-- "Turn on fail-safe mode, then switch the guest Wi-Fi off."
-- "Back up the router's configuration before we start."
 
 ## Safe by design
 
@@ -38,7 +39,8 @@ You make those changes in the router's web interface.
 configuration only, and saving is a separate step. The assistant is told to
 show you the change and to save it only once you agree, and your assistant app
 asks before each change. A reboot discards anything unsaved. With fail-safe
-mode on, the router also undoes a change that cuts it off.
+mode on, a save also has to be confirmed, so the router undoes a saved change
+that cuts it off.
 
 **Every save keeps a backup.** Before anything is saved, the configuration it
 replaces is copied to a file on your computer. If that copy cannot be made,
@@ -73,7 +75,36 @@ you approve it. [SECURITY.md](SECURITY.md) covers the full threat model.
 
 ### 1. Install
 
-Requires Go 1.27.5 or newer.
+**Download** the archive for your system from the
+[releases page](https://github.com/baranovskis/keenetic-mcp/releases):
+Windows, macOS, Linux or FreeBSD, for Intel/AMD (`amd64`) or ARM (`arm64`)
+processors. Unpack it and put `keenetic-mcp` (`keenetic-mcp.exe` on Windows)
+wherever you like. It is a single file with nothing else to install.
+
+Check that the download is the one the project built. `SHA256SUMS` lists every
+archive's checksum:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS                  # Linux and FreeBSD
+shasum -a 256 keenetic-mcp_v1.0.0_darwin_arm64.tar.gz     # macOS: compare with its line in SHA256SUMS
+```
+
+```powershell
+(Get-FileHash .\keenetic-mcp_v1.0.0_windows_amd64.zip).Hash   # Windows: compare with its line in SHA256SUMS
+```
+
+Every archive also carries a signed record of how it was built: from which
+commit, by which workflow. With the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify keenetic-mcp_v1.0.0_windows_amd64.zip --repo baranovskis/keenetic-mcp
+```
+
+The binaries are not code-signed, so Windows SmartScreen may warn before the
+first run (More info, then Run anyway), and macOS refuses a downloaded binary
+until you clear its quarantine flag: `xattr -d com.apple.quarantine keenetic-mcp`.
+
+**Or build it** with Go 1.27.5 or newer:
 
 ```sh
 go install github.com/baranovskis/keenetic-mcp/cmd/keenetic-mcp@latest
@@ -84,6 +115,10 @@ Or from a checkout:
 ```sh
 go build -trimpath -o keenetic-mcp.exe ./cmd/keenetic-mcp   # drop .exe outside Windows
 ```
+
+`make release VERSION=v1.0.0` builds the same archives as the releases into
+`dist/`. Builds are reproducible: the same commit and Go version give the same
+bytes, so you can check a release against your own build.
 
 ### 2. Connect it to your router
 
@@ -143,21 +178,25 @@ Plain HTTP works for local addresses: private, link-local or loopback, such as
 | `config_diff` | What differs between the saved and the running configuration |
 | `rci_command` | Change the running configuration (up to 20 commands, with a reason) |
 | `save_config` | Make the running configuration permanent |
+| `confirm_changes` | Confirm a save that fail-safe mode is waiting on |
 | `enable_fail_safe` | Turn on the router's fail-safe mode |
 | `backup_config` | Copy the saved configuration to a file on this computer |
 
-The last four are left out with `--read-only`.
+The last five are left out with `--read-only`.
 
 ### How a change works
 
 1. The assistant sends the change with `rci_command`. It goes to the running
    configuration only.
 2. The router answers an unknown setting with success and does nothing, so the
-   server compares the configuration checksum before and after. The assistant
-   is told whether anything really changed.
+   server compares the running configuration before and after, by its text as
+   well as its checksum: some firmware moves the checksum only on a save. The
+   assistant is told whether anything really changed.
 3. You see `config_diff`, the change line by line.
 4. `save_config` makes it permanent, once you agree. It first backs up the
    configuration it replaces. Until the save, a reboot undoes the change.
+5. With fail-safe mode on, the save then waits for `confirm_changes`, once you
+   have checked that everything still works.
 
 The router also changes its configuration by itself, for instance to remember
 a device that joins your network. Those changes count as unsaved too, show in
@@ -166,9 +205,13 @@ a device that joins your network. Those changes count as unsaved too, show in
 ### Fail-safe mode
 
 Keenetic's fail-safe mode is a safety net for changes that cut you off. While
-it is on, a change starts a timer. If the change leaves the router cut off
-from management, the router reboots into the saved configuration when the
-timer runs out, which undoes the change. Saving stops the timer.
+it is on, a save starts a timer, and the save has to be confirmed before the
+timer runs out. If it is not, the router reboots into the configuration saved
+before, which undoes the save. A change that cuts you off cannot be confirmed,
+because nothing reaches the router any more, so it is undone. This is how
+KeeneticOS 5.1.10 behaved when tested: a change alone started no timer, a
+second save did not restart it, and only a confirmation stopped it. The web
+interface works the same way, because it saves every change.
 
 - `enable_fail_safe` turns it on, with a timer of 60 seconds to a day (180 by
   default, as the web interface sets). It is refused while other changes are
@@ -176,15 +219,18 @@ timer runs out, which undoes the change. Saving stops the timer.
 - Whether it worked is read from the router's own report of the mode.
   KeeneticOS 5.1 keeps the setting outside the configuration file, so on
   5.1 there is nothing to save. Firmware that keeps it in the configuration
-  gets it saved, with a backup first. Whether the mode lasts through a reboot
-  on 5.1 is not yet known: check General system settings after one.
-- Each `rci_command` reply says what fail-safe will do about that change: off,
-  watching it (with the seconds left), or on but not watching it.
+  gets it saved, with a backup first. On 5.1.10 the mode stayed on through a
+  reboot.
+- `save_config` says when a save waits for confirmation, and how many seconds
+  are left. Check that what you need still works (the internet, the devices
+  the change touched), then let the assistant call `confirm_changes`. To undo
+  the save instead, let the timer run out.
+- `confirm_changes` sends the request the web interface's confirm button
+  sends, `system configuration fail-safe commit`, and reads back whether the
+  timer stopped. If it did not, confirm in the web interface before the time
+  is up.
+- Each `rci_command` reply says what fail-safe will do about that change.
 - Turning it off is left to the router's web interface.
-
-Keenetic documents the timer for changes made in its web interface. Whether it
-also watches changes sent through the API shows in the `rci_command` reply,
-taken from what the router reports.
 
 ### Backups
 
@@ -252,12 +298,13 @@ holds the configuration copies described above.
 
 ## Status
 
-An early release. The router logins (`ndw4`, then the older `ndw2`) and
-fail-safe support follow Keenetic's documentation and the published protocol
-descriptions. They are tested against a simulated router that checks every
-step of the login, but not yet against real firmware. If something does not
-work with your router, please open an issue with the model and firmware
-version.
+An early release. The router logins (`ndw4`, then the older `ndw2`) follow the
+published protocol descriptions and are tested against a simulated router that
+checks every step of the login. On real hardware, a Keenetic Titan (KN-1812)
+with KeeneticOS 5.1.10, the `ndw2` login, the read tools, a change, a save with
+its backup, fail-safe mode and its reboot have been tried; `ndw4` and
+`confirm_changes` have not yet. If something does not work with your router,
+please open an issue with the model and firmware version.
 
 ## Development
 
