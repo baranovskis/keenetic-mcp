@@ -194,7 +194,10 @@ about it, and what it does not cover.
   shape seen on KeeneticOS 5.1.3 and 5.1.10. On 5.1.10 the setting is kept
   outside the configuration file and survived a reboot, and a save waited for
   confirmation. The confirmation request is the web interface's, read from
-  its code, and is not yet tried on a router.
+  its code; on 5.1.10 the router answered it with "committed fail-safe
+  configuration changes." and stopped the timer. Other versions may differ,
+  which is why `confirm_changes` reads the timer back rather than trusting
+  the answer.
 
 ## Reporting
 

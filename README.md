@@ -301,9 +301,11 @@ holds the configuration copies described above.
 An early release. The router logins (`ndw4`, then the older `ndw2`) follow the
 published protocol descriptions and are tested against a simulated router that
 checks every step of the login. On real hardware, a Keenetic Titan (KN-1812)
-with KeeneticOS 5.1.10, the `ndw2` login, the read tools, a change, a save with
-its backup, fail-safe mode and its reboot have been tried; `ndw4` and
-`confirm_changes` have not yet. If something does not work with your router,
+with KeeneticOS 5.1.10, these have been tried: the `ndw2` login, the
+read tools, a change and its undo, a save with its backup, the backup command,
+fail-safe mode, its reboot when a save went unconfirmed, and `confirm_changes`
+stopping the timer. Not yet tried on real hardware: the `ndw4` login, and the
+macOS and Linux credential stores. If something does not work with your router,
 please open an issue with the model and firmware version.
 
 ## Development
