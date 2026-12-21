@@ -8,17 +8,34 @@
 package backup
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/baranovskis/keenetic-mcp/internal/router"
 )
 
 // Store writes backups under Dir, one folder per profile.
 type Store struct {
 	Dir string
+}
+
+// Take downloads the router's saved configuration and keeps it. A file
+// without the router's checksum line is not trusted to be the whole
+// configuration, and a backup that may not restore is no backup.
+func (s Store) Take(ctx context.Context, c *router.Client, profile string) (string, error) {
+	text, err := c.Text(ctx, router.StartupConfig)
+	if err != nil {
+		return "", err
+	}
+	if router.SavedChecksum(text) == "" {
+		return "", errors.New("the saved configuration came back without the router's checksum line, so it may not be complete")
+	}
+	return s.Save(profile, []byte(text), time.Now())
 }
 
 // Save writes text to a new file named for the time, and returns its path.
@@ -28,6 +45,9 @@ func (s Store) Save(profile string, text []byte, now time.Time) (string, error) 
 	if s.Dir == "" || !filepath.IsAbs(s.Dir) {
 		// A relative folder would land wherever the server was started.
 		return "", fmt.Errorf("the backup folder %q is not an absolute path", s.Dir)
+	}
+	if profile == "" || profile == "." || profile == ".." || filepath.Base(profile) != profile {
+		return "", fmt.Errorf("the profile name %q cannot be a folder name", profile)
 	}
 	if len(text) == 0 {
 		return "", errors.New("the router returned an empty configuration, so there is nothing to back up")

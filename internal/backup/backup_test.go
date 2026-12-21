@@ -36,4 +36,12 @@ func TestSave(t *testing.T) {
 	if _, err := s.Save("default", nil, now); err == nil {
 		t.Fatal("an empty configuration should not become a backup")
 	}
+	for _, name := range []string{"", ".", "..", "../outside", "a/b"} {
+		if _, err := s.Save(name, []byte("x"), now); err == nil {
+			t.Errorf("profile %q should not name a folder outside the backups", name)
+		}
+	}
+	if _, err := (backup.Store{Dir: "relative"}).Save("default", []byte("x"), now); err == nil {
+		t.Fatal("a relative backup folder should be refused")
+	}
 }

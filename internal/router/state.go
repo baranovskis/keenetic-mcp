@@ -74,6 +74,15 @@ type LastChange struct {
 // The router stamps the saved configuration with its checksum in a comment.
 var savedChecksum = regexp.MustCompile(`(?im)^!\s*\$+\s*Md5 checksum:\s*([0-9a-f]{32})`)
 
+// SavedChecksum is the checksum the router stamps on the saved configuration,
+// or "" when the text has none.
+func SavedChecksum(text string) string {
+	if m := savedChecksum.FindStringSubmatch(text); len(m) == 2 {
+		return m[1]
+	}
+	return ""
+}
+
 // RunningChecksum moves whenever the running configuration changes.
 func (c *Client) RunningChecksum(ctx context.Context) (string, error) {
 	last, err := c.LastChange(ctx)
@@ -134,9 +143,7 @@ func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 		RunningChecksum: last.Checksum, FailSafe: last.FailSafe,
 	}
 	if text, err := c.Text(ctx, StartupConfig); err == nil {
-		if m := savedChecksum.FindStringSubmatch(text); m != nil {
-			st.SavedChecksum = m[1]
-		}
+		st.SavedChecksum = SavedChecksum(text)
 	}
 	if st.RunningChecksum != "" && st.SavedChecksum != "" {
 		unsaved := st.RunningChecksum != st.SavedChecksum

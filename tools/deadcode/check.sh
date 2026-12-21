@@ -9,7 +9,10 @@ for os in ${LINT_GOOS:-linux windows darwin freebsd}; do
 	echo ">> deadcode GOOS=$os"
 	# Paths are made repository-relative with forward slashes, and line:column dropped, so the
 	# allow list holds on every machine and survives edits above a listed function.
-	dead=$(GOOS=$os deadcode -test ./... | sed -e 's#[\\]#/#g' -e 's#^.*keenetic-mcp/##' -e 's#:[0-9]*:[0-9]*:#:#' |
+	# Run on its own first: in a pipeline its exit status would be lost, and a
+	# deadcode that cannot load the packages would pass as "nothing dead".
+	out=$(GOOS=$os deadcode -test ./...)
+	dead=$(printf '%s\n' "$out" | sed -e 's#[\\]#/#g' -e 's#^.*keenetic-mcp/##' -e 's#:[0-9]*:[0-9]*:#:#' |
 		grep -vxF -f "$allow" || true)
 	if [ -n "$dead" ]; then
 		echo "$dead"

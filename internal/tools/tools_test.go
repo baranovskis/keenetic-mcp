@@ -595,3 +595,14 @@ func TestEnableFailSafeBacksUpToo(t *testing.T) {
 		t.Fatalf("turning fail-safe on saves, so it should back up first: %s", out)
 	}
 }
+
+func TestOnlyAWholeConfigurationIsABackup(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.BareStartup = true
+	if _, err := e.run(t, "backup_config", `{}`); err == nil || !strings.Contains(err.Error(), "checksum line") {
+		t.Fatalf("want a refusal for a configuration without its checksum, got %v", err)
+	}
+	if files := e.backupFiles(t); len(files) != 0 {
+		t.Fatalf("no backup should have been written: %v", files)
+	}
+}

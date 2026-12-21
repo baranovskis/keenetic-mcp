@@ -387,11 +387,7 @@ func backupNow(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	text, err := client.Text(ctx, router.StartupConfig)
-	if err != nil {
-		return err
-	}
-	path, err := store.Save(*profile, []byte(text), time.Now())
+	path, err := store.Take(ctx, client, *profile)
 	if err != nil {
 		return err
 	}

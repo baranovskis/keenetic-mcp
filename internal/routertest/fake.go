@@ -48,6 +48,9 @@ type Fake struct {
 	AuthPosts, BadLogins int
 	// NoChecksum leaves the checksum out of show/last-change.
 	NoChecksum bool
+	// BareStartup serves the saved configuration without its header, the
+	// checksum line included.
+	BareStartup bool
 	// Reads lists every path read with GET under /rci/.
 	Reads []string
 
@@ -129,6 +132,10 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/ci/running-config.txt":
 		fmt.Fprintf(w, "! $$$ Md5 checksum: %s\n%s\n", Checksum(f.Running), strings.Join(f.Running, "\n"))
 	case r.URL.Path == "/ci/startup-config.txt":
+		if f.BareStartup {
+			fmt.Fprintf(w, "%s\n", strings.Join(f.Saved, "\n"))
+			return
+		}
 		fmt.Fprintf(w, "! $$$ Model: Test\n! $$$ Md5 checksum: %s\n%s\n", Checksum(f.Saved), strings.Join(f.Saved, "\n"))
 	case r.URL.Path == "/rci/" && r.Method == http.MethodPost:
 		f.command(w, r)

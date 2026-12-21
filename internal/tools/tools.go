@@ -695,11 +695,7 @@ func (d Deps) save(ctx context.Context, c *router.Client, st router.ConfigState)
 
 // backup copies the router's saved configuration to a file on this computer.
 func (d Deps) backup(ctx context.Context, c *router.Client) (string, error) {
-	text, err := c.Text(ctx, router.StartupConfig)
-	if err != nil {
-		return "", err
-	}
-	return d.Backups.Save(d.Profile, []byte(text), time.Now())
+	return d.Backups.Take(ctx, c, d.Profile)
 }
 
 func (d Deps) backupConfig() mcp.Tool {
