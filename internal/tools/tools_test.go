@@ -450,9 +450,15 @@ func TestEnableFailSafeSavesNothingElse(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unsaved changes") {
 		t.Fatalf("want a refusal while changes are unsaved, got %v", err)
 	}
+	// Without the checksum, the text still shows the change.
 	e.fake.NoChecksum = true
+	if _, err := e.run(t, "enable_fail_safe", `{}`); err == nil || !strings.Contains(err.Error(), "unsaved changes") {
+		t.Fatalf("want a refusal from the text when the checksum is missing, got %v", err)
+	}
+	// Without either, nothing can be told.
+	e.fake.NoRunningText = true
 	if _, err := e.run(t, "enable_fail_safe", `{}`); err == nil || !strings.Contains(err.Error(), "unknown") {
-		t.Fatalf("want a refusal when the checksums cannot be read, got %v", err)
+		t.Fatalf("want a refusal when the configurations cannot be compared, got %v", err)
 	}
 	if len(e.fake.Commands) != sent || e.fake.FailSafe != 0 {
 		t.Fatalf("nothing should have been sent: %s", e.fake.Commands[sent:])
@@ -604,5 +610,48 @@ func TestOnlyAWholeConfigurationIsABackup(t *testing.T) {
 	}
 	if files := e.backupFiles(t); len(files) != 0 {
 		t.Fatalf("no backup should have been written: %v", files)
+	}
+}
+
+// The router adds lines itself, a device that joins for one, without moving
+// the checksum show/last-change reports: the text has to decide.
+var deviceJoined = []string{`known host "laptop" b4:b5:b6:00:00:01`}
+
+func TestConfigStateSeesChangesTheRouterMadeItself(t *testing.T) {
+	e := newEnv(t, false)
+	if out := e.mustRun(t, "config_state", `{}`); !strings.Contains(out, `"unsaved_changes":false`) {
+		t.Fatalf("a fresh router has nothing unsaved: %s", out)
+	}
+	e.fake.RouterAdded = deviceJoined
+	out := e.mustRun(t, "config_state", `{}`)
+	if !strings.Contains(out, `"unsaved_changes":true`) || !strings.Contains(out, "the router changed it itself") {
+		t.Fatalf("want the router's own change reported as unsaved, with why: %s", out)
+	}
+	if diff := e.mustRun(t, "config_diff", `{}`); !strings.Contains(diff, deviceJoined[0]) {
+		t.Fatalf("config_state and config_diff should agree: %s", diff)
+	}
+}
+
+func TestSaveKeepsChangesTheRouterMadeItself(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.RouterAdded = deviceJoined
+	out := e.mustRun(t, "save_config", `{}`)
+	if !strings.Contains(out, `"saved":true`) || !slices.Contains(e.fake.Saved, deviceJoined[0]) {
+		t.Fatalf("want the router's own change saved: %s", out)
+	}
+	if out := e.mustRun(t, "config_state", `{}`); !strings.Contains(out, `"unsaved_changes":false`) {
+		t.Fatalf("nothing should be unsaved after the save: %s", out)
+	}
+}
+
+func TestEnableFailSafeRefusesChangesTheRouterMadeItself(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.RouterAdded = deviceJoined
+	saved := slices.Clone(e.fake.Saved)
+	if _, err := e.run(t, "enable_fail_safe", `{}`); err == nil || !strings.Contains(err.Error(), "unsaved changes") {
+		t.Fatalf("want a refusal, since saving would keep the router's own change too, got %v", err)
+	}
+	if !slices.Equal(e.fake.Saved, saved) || len(e.fake.Commands) != 0 {
+		t.Fatal("nothing should have been sent or saved")
 	}
 }

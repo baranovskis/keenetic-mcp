@@ -407,7 +407,8 @@ func (d Deps) configState() mcp.Tool {
 	return mcp.Tool{
 		Name: "config_state", Title: "Whether changes are saved",
 		Description: "When the configuration last changed, by whom, and whether the running " +
-			"configuration differs from the saved one, judged by their checksums. Also the router's " +
+			"configuration differs from the saved one, judged by their checksums and their text (the " +
+			"router changes its configuration itself without moving the checksum). Also the router's " +
 			"fail-safe mode: whether it is on, and whether its timer is watching a change.",
 		ReadOnly: true, Idempotent: true,
 		Run: func(ctx context.Context, args json.RawMessage) (string, error) {
@@ -793,11 +794,11 @@ func (d Deps) enableFailSafe() mcp.Tool {
 			// Turning the mode on ends in a save, and a save keeps everything.
 			switch {
 			case before.Unsaved == nil:
-				return "", errors.New("refused: the checksums could not be read, so it is unknown whether saving " +
+				return "", errors.New("refused: the configurations could not be compared, so it is unknown whether saving " +
 					"would keep other changes too. Try again, or turn fail-safe on in the web interface")
 			case *before.Unsaved:
-				return "", errors.New("refused: there are unsaved changes, and turning on fail-safe saves the " +
-					"configuration. Save them with save_config, or undo them, first")
+				return "", errors.New("refused: there are unsaved changes (config_diff shows them), and turning on " +
+					"fail-safe saves the configuration. Save them with save_config, or undo them, first")
 			}
 			entry := audit.Entry{Tool: "enable_fail_safe", Outcome: "attempt", Before: before.RunningChecksum, Commands: redactedCopy([]any{command})}
 			if err := d.record(entry); err != nil {

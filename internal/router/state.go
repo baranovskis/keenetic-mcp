@@ -3,9 +3,13 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
+
+	"github.com/baranovskis/keenetic-mcp/internal/textdiff"
 )
 
 // ConfigState says whether the running configuration has been saved.
@@ -15,8 +19,11 @@ type ConfigState struct {
 	LastChangedVia  string `json:"last_changed_via,omitempty"`
 	RunningChecksum string `json:"running_checksum,omitempty"`
 	SavedChecksum   string `json:"saved_checksum,omitempty"`
-	// Nil when either checksum could not be read: never a guess.
+	// True when the checksums differ or the two configurations' text does;
+	// nil when that cannot be told: never a guess.
 	Unsaved *bool `json:"unsaved_changes"`
+	// Why Unsaved is what it is, when the checksums alone would mislead.
+	Note string `json:"note,omitempty"`
 	// Nil when the firmware reports no fail-safe state.
 	FailSafe *FailSafe `json:"fail_safe,omitempty"`
 }
@@ -31,8 +38,8 @@ type FailSafe struct {
 	On     bool   `json:"on"`
 	Action string `json:"action,omitempty"`
 	// TimerRunning is the router's "unsaved" flag: a change is being watched.
-	// It says nothing about whether the configuration is saved; the checksums
-	// do (see ConfigState).
+	// It says nothing about whether the configuration is saved; ConfigState
+	// does.
 	TimerRunning bool `json:"timer_running"`
 	SecondsLeft  int  `json:"seconds_left,omitempty"`
 	// Passed on as the router reports them; their meaning is not documented.
@@ -142,12 +149,29 @@ func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 		LastChangedAt: last.Date, LastChangedBy: last.User, LastChangedVia: last.Agent,
 		RunningChecksum: last.Checksum, FailSafe: last.FailSafe,
 	}
-	if text, err := c.Text(ctx, StartupConfig); err == nil {
-		st.SavedChecksum = SavedChecksum(text)
+	saved, savedErr := c.Text(ctx, StartupConfig)
+	if savedErr == nil {
+		st.SavedChecksum = SavedChecksum(saved)
 	}
-	if st.RunningChecksum != "" && st.SavedChecksum != "" {
-		unsaved := st.RunningChecksum != st.SavedChecksum
-		st.Unsaved = &unsaved
+	if st.RunningChecksum != "" && st.SavedChecksum != "" && st.RunningChecksum != st.SavedChecksum {
+		st.Unsaved = new(true)
+		return st, nil
+	}
+	// Equal checksums are not enough. The router changes its own running
+	// configuration, registering a device that joins the network for one,
+	// without moving the checksum show/last-change reports. So the text
+	// decides, compared as config_diff compares it.
+	running, runningErr := c.Text(ctx, RunningConfig)
+	if err := errors.Join(savedErr, runningErr); err != nil {
+		// Unknown is an answer here, not a failure: say why, and guess nothing.
+		st.Note = "The configurations could not be compared, so whether anything is unsaved is unknown: " + err.Error()
+		return st, nil //nolint:nilerr // unknown is the answer: Unsaved stays nil, and Note says why
+	}
+	differs := !slices.Equal(textdiff.Lines(saved), textdiff.Lines(running))
+	st.Unsaved = &differs
+	if differs {
+		st.Note = "The checksums agree, but the running configuration's text differs from the saved one: " +
+			"the router changed it itself, by registering a device for example. config_diff shows how."
 	}
 	return st, nil
 }

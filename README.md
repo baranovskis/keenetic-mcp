@@ -159,6 +159,10 @@ The last four are left out with `--read-only`.
 4. `save_config` makes it permanent, once you agree. It first backs up the
    configuration it replaces. Until the save, a reboot undoes the change.
 
+The router also changes its configuration by itself, for instance to remember
+a device that joins your network. Those changes count as unsaved too, show in
+`config_diff`, and are kept by the next save.
+
 ### Fail-safe mode
 
 Keenetic's fail-safe mode is a safety net for changes that cut you off. While

@@ -51,6 +51,13 @@ type Fake struct {
 	// BareStartup serves the saved configuration without its header, the
 	// checksum line included.
 	BareStartup bool
+	// NoRunningText answers the running configuration's text with an error.
+	NoRunningText bool
+	// RouterAdded are lines the router added to the running configuration
+	// itself, as a real one does when a device joins: they show in the
+	// running configuration's text but do not move show/last-change's
+	// checksum. A save keeps them.
+	RouterAdded []string
 	// Reads lists every path read with GET under /rci/.
 	Reads []string
 
@@ -129,8 +136,11 @@ func (f *Fake) serve(w http.ResponseWriter, r *http.Request) {
 		f.authPost(w, r)
 	case !f.loggedIn(r):
 		w.WriteHeader(http.StatusUnauthorized)
+	case r.URL.Path == "/ci/running-config.txt" && f.NoRunningText:
+		w.WriteHeader(http.StatusInternalServerError)
 	case r.URL.Path == "/ci/running-config.txt":
-		fmt.Fprintf(w, "! $$$ Md5 checksum: %s\n%s\n", Checksum(f.Running), strings.Join(f.Running, "\n"))
+		lines := slices.Concat(f.Running, f.RouterAdded)
+		fmt.Fprintf(w, "! $$$ Md5 checksum: %s\n%s\n", Checksum(lines), strings.Join(lines, "\n"))
 	case r.URL.Path == "/ci/startup-config.txt":
 		if f.BareStartup {
 			fmt.Fprintf(w, "%s\n", strings.Join(f.Saved, "\n"))
@@ -322,6 +332,7 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(text, `{"parse"`):
 		f.parse(w, body)
 	case strings.Contains(text, `"save"`):
+		f.Running, f.RouterAdded = slices.Concat(f.Running, f.RouterAdded), nil
 		f.Saved = append([]string(nil), f.Running...)
 		f.failSafeLeft = 0
 		_, _ = io.WriteString(w, `{"status":[{"status":"message","message":"saving (http/rci)."}]}`)

@@ -125,7 +125,10 @@ about it, and what it does not cover.
   `parse`, because the firmware documents only the CLI form. This is the one
   `parse` the server ever sends: `rci_command` still refuses `parse` and all of
   `system configuration`. Turning the mode on ends in a save, so it is refused
-  while other changes are unsaved, or while the checksums cannot tell. Turning
+  while other changes are unsaved, or while that cannot be told. "Unsaved" is
+  judged by the checksums and by the configurations' text, because the router
+  changes its own configuration (registering a device that joins, say)
+  without moving the checksum it reports. Turning
   it off is left to the web interface.
 - **`--read-only` removes the write tools entirely.** They are not just
   disabled: the model never sees them.
