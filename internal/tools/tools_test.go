@@ -655,3 +655,13 @@ func TestEnableFailSafeRefusesChangesTheRouterMadeItself(t *testing.T) {
 		t.Fatal("nothing should have been sent or saved")
 	}
 }
+
+func TestConfigStateSaysWhenAChecksumIsMissing(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.NoChecksum = true
+	e.fake.RouterAdded = deviceJoined
+	out := e.mustRun(t, "config_state", `{}`)
+	if !strings.Contains(out, `"unsaved_changes":true`) || !strings.Contains(out, "A checksum could not be read") {
+		t.Fatalf("want unsaved, without claiming the checksums agree: %s", out)
+	}
+}

@@ -169,7 +169,11 @@ func (c *Client) ConfigState(ctx context.Context) (ConfigState, error) {
 	}
 	differs := !slices.Equal(textdiff.Lines(saved), textdiff.Lines(running))
 	st.Unsaved = &differs
-	if differs {
+	switch {
+	case differs && (st.RunningChecksum == "" || st.SavedChecksum == ""):
+		st.Note = "A checksum could not be read, but the running configuration's text differs from the " +
+			"saved one. config_diff shows how."
+	case differs:
 		st.Note = "The checksums agree, but the running configuration's text differs from the saved one: " +
 			"the router changed it itself, by registering a device for example. config_diff shows how."
 	}
