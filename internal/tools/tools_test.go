@@ -414,31 +414,72 @@ func TestLongRepliesAreCut(t *testing.T) {
 	t.Fatal("no running_config tool")
 }
 
+// KeeneticOS 5.1 keeps fail-safe outside the configuration: turning it on
+// changes no line, so there is nothing to save, and the router's own report
+// of the mode is what tells it worked.
 func TestEnableFailSafe(t *testing.T) {
 	e := newEnv(t, false)
+	saved := slices.Clone(e.fake.Saved)
 	out := e.mustRun(t, "enable_fail_safe", `{"seconds":300}`)
-	if !strings.Contains(out, `"saved":true`) || !strings.Contains(out, `"on":true`) || !strings.Contains(out, "300-second") {
-		t.Fatalf("want fail-safe on and saved: %s", out)
+	if !strings.Contains(out, `"on":true`) || !strings.Contains(out, "300-second") ||
+		!strings.Contains(out, "outside its configuration") || !strings.Contains(out, `"saved":false`) {
+		t.Fatalf("want fail-safe on, with nothing to save: %s", out)
 	}
-	if e.fake.FailSafe != 300 || !slices.Equal(e.fake.Saved, e.fake.Running) {
-		t.Fatalf("the router should hold and have saved a 300-second timer: %d", e.fake.FailSafe)
+	if e.fake.FailSafe != 300 || !slices.Equal(e.fake.Saved, saved) {
+		t.Fatalf("the router should hold a 300-second timer and save nothing: %d", e.fake.FailSafe)
+	}
+	if files := e.backupFiles(t); len(files) != 0 {
+		t.Fatalf("nothing saved, so no backup was needed: %v", files)
 	}
 	state := e.mustRun(t, "config_state", `{}`)
 	if !strings.Contains(state, `"fail_safe":{"on":true,"action":"reboot","timer_running":false}`) {
 		t.Fatalf("config_state should report fail-safe on: %s", state)
 	}
-	// The same timer again changes nothing, and nothing is saved.
-	out = e.mustRun(t, "enable_fail_safe", `{"seconds":300}`)
-	if !strings.Contains(out, `"saved":false`) || !strings.Contains(out, "already") {
-		t.Fatalf("a repeat should be a no-op: %s", out)
+	// Again, with it on already.
+	if out := e.mustRun(t, "enable_fail_safe", `{"seconds":300}`); !strings.Contains(out, "was on already") {
+		t.Fatalf("a repeat should say the mode was on: %s", out)
 	}
-	if got := outcomes(e.entries(t)); got != "attempt,saved,attempt,unchanged" {
+	if got := outcomes(e.entries(t)); got != "attempt,on,attempt,on" {
 		t.Fatalf("audit: %s", got)
 	}
 	// The default is the web interface's 180 seconds.
 	e.mustRun(t, "enable_fail_safe", `{}`)
 	if e.fake.FailSafe != 180 {
 		t.Fatalf("default timer: %d", e.fake.FailSafe)
+	}
+}
+
+// Firmware that keeps the setting as a configuration line gets it saved.
+func TestEnableFailSafeSavesItWhenItIsConfiguration(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.FailSafeInConfig = true
+	out := e.mustRun(t, "enable_fail_safe", `{"seconds":300}`)
+	if !strings.Contains(out, `"saved":true`) || !strings.Contains(out, "300-second timer, and saved") {
+		t.Fatalf("want fail-safe on and saved: %s", out)
+	}
+	if !slices.Equal(e.fake.Saved, e.fake.Running) || !slices.ContainsFunc(e.fake.Saved, func(l string) bool {
+		return strings.Contains(l, "fail-safe timer reboot 300")
+	}) {
+		t.Fatalf("the saved configuration should hold the timer: %v", e.fake.Saved)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,saved" {
+		t.Fatalf("audit: %s", got)
+	}
+}
+
+// The command is accepted, but the router never reports the mode on.
+func TestEnableFailSafeSaysWhenTheModeStaysOff(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.FailSafeNeverOn = true
+	if out := e.mustRun(t, "enable_fail_safe", `{}`); !strings.Contains(out, "does not report fail-safe as on") {
+		t.Fatalf("want the mode reported as still off: %s", out)
+	}
+	e.fake.NoFailSafe = true
+	if out := e.mustRun(t, "enable_fail_safe", `{}`); !strings.Contains(out, "does not report fail-safe mode") {
+		t.Fatalf("want an unconfirmed result when the firmware reports no mode: %s", out)
+	}
+	if got := outcomes(e.entries(t)); got != "attempt,not-on,attempt,sent" {
+		t.Fatalf("audit: %s", got)
 	}
 }
 
@@ -597,6 +638,7 @@ func TestNoBackupNoSave(t *testing.T) {
 
 func TestEnableFailSafeBacksUpToo(t *testing.T) {
 	e := newEnv(t, false)
+	e.fake.FailSafeInConfig = true
 	if out := e.mustRun(t, "enable_fail_safe", `{}`); !strings.Contains(out, `"backup"`) || len(e.backupFiles(t)) != 1 {
 		t.Fatalf("turning fail-safe on saves, so it should back up first: %s", out)
 	}

@@ -66,6 +66,12 @@ type Fake struct {
 	// NoFailSafe leaves the fail-safe block out of show/last-change, as
 	// firmware without the mode would.
 	NoFailSafe bool
+	// FailSafeInConfig keeps the fail-safe setting as a configuration line,
+	// so turning it on leaves something to save. KeeneticOS 5.1 keeps it
+	// outside the configuration, which is the default here.
+	FailSafeInConfig bool
+	// FailSafeNeverOn accepts the fail-safe command but leaves the mode off.
+	FailSafeNeverOn bool
 	// FailSafeIgnoresRCI keeps the timer from watching changes sent over
 	// RCI, should the real router watch only its web interface.
 	FailSafeIgnoresRCI bool
@@ -298,7 +304,7 @@ func (f *Fake) read(w http.ResponseWriter, path string) {
 		}
 		if !f.NoFailSafe {
 			action := ""
-			if f.FailSafe > 0 {
+			if f.FailSafe > 0 && !f.FailSafeNeverOn {
 				action = "reboot"
 			}
 			last["fail-safe"] = map[string]any{
@@ -350,7 +356,8 @@ func (f *Fake) command(w http.ResponseWriter, r *http.Request) {
 }
 
 // parse runs the fail-safe CLI line, the only one the fake knows. The setting
-// lives in the system block, as a configuration line does.
+// is kept outside the configuration, as KeeneticOS 5.1 keeps it, unless
+// FailSafeInConfig puts it in the system block.
 func (f *Fake) parse(w http.ResponseWriter, body []byte) {
 	var in struct {
 		Parse string `json:"parse"`
@@ -365,11 +372,13 @@ func (f *Fake) parse(w http.ResponseWriter, body []byte) {
 		io.WriteString(w, `{"parse":{"status":[{"status":"error","code":"7","ident":"Command::Base","message":"invalid command"}]}}`)
 		return
 	}
-	line := fmt.Sprintf("    configuration fail-safe timer reboot %d", n)
-	if i := slices.IndexFunc(f.Running, func(l string) bool { return strings.Contains(l, "fail-safe") }); i >= 0 {
-		f.Running[i] = line
-	} else {
-		f.Running = slices.Insert(f.Running, 1, line)
+	if f.FailSafeInConfig {
+		line := fmt.Sprintf("    configuration fail-safe timer reboot %d", n)
+		if i := slices.IndexFunc(f.Running, func(l string) bool { return strings.Contains(l, "fail-safe") }); i >= 0 {
+			f.Running[i] = line
+		} else {
+			f.Running = slices.Insert(f.Running, 1, line)
+		}
 	}
 	f.FailSafe = n
 	fmt.Fprintf(w, `{"parse":{"status":[{"status":"message","code":"0","ident":"Core::System::Mtd::ConfigStorage","message":"Enabled a %d-second fail-safe \"reboot\" timer."}]}}`, n)

@@ -758,7 +758,8 @@ func failSafeNote(fs router.FailSafe) string {
 func (d Deps) enableFailSafe() mcp.Tool {
 	return mcp.Tool{
 		Name: "enable_fail_safe", Title: "Turn on fail-safe mode",
-		Description: "Turns on the router's fail-safe mode and saves that setting. While it is on, a change " +
+		Description: "Turns on the router's fail-safe mode, and saves the setting if the router keeps it in its " +
+			"configuration (KeeneticOS 5.1 keeps it outside). While it is on, a change " +
 			"that cuts the router off from every management session is undone: when the timer runs out, the " +
 			"router reboots into the saved configuration. Offer it before a change that could cut this " +
 			"computer off. Refused while there are unsaved changes, so that nothing else is saved with it. " +
@@ -810,19 +811,33 @@ func (d Deps) enableFailSafe() mcp.Tool {
 				return "", errors.Join(err, d.recordOutcome(entry))
 			}
 			result := map[string]any{"router_messages": routerMessages(raw), "saved": false}
-			last, err := c.LastChange(ctx)
-			entry.After = last.Checksum
+			// The router's own report of the mode decides, not the checksum:
+			// KeeneticOS 5.1 keeps the setting outside the configuration file,
+			// so turning it on changes neither the text nor the checksum.
+			after, err := c.ConfigState(ctx)
+			entry.After = after.RunningChecksum
+			result["fail_safe"] = after.FailSafe
+			wasOn := before.FailSafe != nil && before.FailSafe.On
 			switch {
-			case err != nil || last.Checksum == "":
+			case err != nil:
 				entry.Outcome = "sent"
-				result["note"] = "Sent, but the checksum could not be read, so nothing was saved. Check config_state."
-			case last.Checksum == before.RunningChecksum:
-				entry.Outcome = "unchanged"
-				result["fail_safe"] = last.FailSafe
-				result["note"] = "The running configuration did not change, so nothing was saved: fail-safe " +
-					"mode is probably on with this timer already."
-			default:
-				st, saved, path, err := d.save(ctx, c, before)
+				result["note"] = "Sent, but the router's state could not be read back, so nothing was saved. Check config_state."
+			case after.FailSafe == nil:
+				entry.Outcome = "sent"
+				result["note"] = "Sent, but this firmware does not report fail-safe mode, so whether it is on cannot be " +
+					"confirmed. Check General system settings in the web interface."
+			case !after.FailSafe.On:
+				entry.Outcome = "not-on"
+				result["note"] = "The router accepted the command, but does not report fail-safe as on. Check General " +
+					"system settings in the web interface."
+			case after.Unsaved == nil:
+				entry.Outcome = "on"
+				result["note"] = "Fail-safe mode is on. Whether that changed the configuration could not be told, so " +
+					"nothing was saved: check config_diff."
+			case *after.Unsaved:
+				// This firmware keeps the setting in the configuration. Nothing
+				// else was unsaved before, so the save keeps only this.
+				st, saved, path, err := d.save(ctx, c, after)
 				entry.Backup, result["backup"] = path, path
 				if err != nil {
 					entry.Outcome, entry.Error = "failed", err.Error()
@@ -830,17 +845,21 @@ func (d Deps) enableFailSafe() mcp.Tool {
 				}
 				entry.After, entry.Outcome = st.RunningChecksum, "saved"
 				result["saved"], result["fail_safe"] = saved, st.FailSafe
-				switch {
-				case !saved:
+				result["note"] = fmt.Sprintf("Fail-safe mode is on with a %d-second timer, and saved.", in.Seconds)
+				if !saved {
 					entry.Outcome = "not-saved"
-					result["note"] = "On, but the saved checksum has not caught up yet: check config_state in a " +
-						"moment. Until the setting is saved, a reboot turns the mode off again."
-				case st.FailSafe == nil || !st.FailSafe.On:
-					result["note"] = "Saved, but the router does not report fail-safe as on. Check General system " +
-						"settings in the web interface."
-				default:
-					result["note"] = fmt.Sprintf("Fail-safe mode is on with a %d-second timer, and saved.", in.Seconds)
+					result["note"] = "On, but the save has not shown in the saved configuration yet: check config_state " +
+						"in a moment. Until it is saved, a reboot turns the mode off again."
 				}
+			case wasOn:
+				entry.Outcome = "on"
+				result["note"] = fmt.Sprintf("Fail-safe mode was on already; the router accepted a %d-second timer. "+
+					"It keeps the setting outside its configuration, so there was nothing to save.", in.Seconds)
+			default:
+				entry.Outcome = "on"
+				result["note"] = fmt.Sprintf("Fail-safe mode is on with a %d-second timer. The router keeps the setting "+
+					"outside its configuration, so there was nothing to save. Whether it lasts through a reboot is not "+
+					"known: check General system settings in the web interface after the next one.", in.Seconds)
 			}
 			if err := d.recordOutcome(entry); err != nil {
 				result["audit_log"] = err.Error()

@@ -124,8 +124,11 @@ about it, and what it does not cover.
   the server from a number it has checked (60 to 86400). It goes through
   `parse`, because the firmware documents only the CLI form. This is the one
   `parse` the server ever sends: `rci_command` still refuses `parse` and all of
-  `system configuration`. Turning the mode on ends in a save, so it is refused
-  while other changes are unsaved, or while that cannot be told. "Unsaved" is
+  `system configuration`. Success is read from the mode the router reports,
+  not from the checksum: KeeneticOS 5.1 keeps the setting outside the
+  configuration. Where firmware keeps it in the configuration, it is saved,
+  so the tool is refused while other changes are unsaved, or while that
+  cannot be told. "Unsaved" is
   judged by the checksums and by the configurations' text, because the router
   changes its own configuration (registering a device that joins, say)
   without moving the checksum it reports. Turning
@@ -172,7 +175,9 @@ about it, and what it does not cover.
   descriptions and are tested against a fake router, not yet against every
   KeeneticOS version. The same goes for fail-safe: the command is the one
   Keenetic documents, and its state is read from `show/last-change` in the
-  shape observed on KeeneticOS 5.1.3.
+  shape seen on KeeneticOS 5.1.3 and 5.1.10. On 5.1.10 the setting is kept
+  outside the configuration file; whether it survives a reboot there is not
+  yet known.
 
 ## Reporting
 

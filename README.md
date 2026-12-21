@@ -143,7 +143,7 @@ Plain HTTP works for local addresses: private, link-local or loopback, such as
 | `config_diff` | What differs between the saved and the running configuration |
 | `rci_command` | Change the running configuration (up to 20 commands, with a reason) |
 | `save_config` | Make the running configuration permanent |
-| `enable_fail_safe` | Turn on the router's fail-safe mode, and save that setting |
+| `enable_fail_safe` | Turn on the router's fail-safe mode |
 | `backup_config` | Copy the saved configuration to a file on this computer |
 
 The last four are left out with `--read-only`.
@@ -171,9 +171,13 @@ from management, the router reboots into the saved configuration when the
 timer runs out, which undoes the change. Saving stops the timer.
 
 - `enable_fail_safe` turns it on, with a timer of 60 seconds to a day (180 by
-  default, as the web interface sets). Turning it on saves the configuration,
-  so it is refused while other changes are unsaved: nothing else gets saved
-  with it.
+  default, as the web interface sets). It is refused while other changes are
+  unsaved, so it can never save them along with its own.
+- Whether it worked is read from the router's own report of the mode.
+  KeeneticOS 5.1 keeps the setting outside the configuration file, so on
+  5.1 there is nothing to save. Firmware that keeps it in the configuration
+  gets it saved, with a backup first. Whether the mode lasts through a reboot
+  on 5.1 is not yet known: check General system settings after one.
 - Each `rci_command` reply says what fail-safe will do about that change: off,
   watching it (with the seconds left), or on but not watching it.
 - Turning it off is left to the router's web interface.
@@ -187,8 +191,8 @@ taken from what the router reports.
 A backup is a copy of the router's saved configuration, the same file the
 router's web interface lets you download. You get one:
 
-- automatically, before every `save_config` (and before `enable_fail_safe`
-  saves its setting);
+- automatically, before every `save_config` (and before `enable_fail_safe`,
+  on firmware where it saves its setting);
 - when you ask the assistant, with `backup_config`;
 - from a terminal, with `keenetic-mcp backup [--profile NAME]`, no assistant
   involved.
