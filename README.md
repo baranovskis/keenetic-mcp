@@ -117,7 +117,7 @@ go build -trimpath -o keenetic-mcp.exe ./cmd/keenetic-mcp   # drop .exe outside 
 ```
 
 `make release VERSION=v1.0.0` builds the same archives as the releases into
-`dist/`. Builds are reproducible: the same commit and Go version give the same
+`dist/`, on Linux (it needs GNU tar and `zip`). Builds are reproducible: the same commit and Go version give the same
 bytes, so you can check a release against your own build.
 
 ### 2. Connect it to your router

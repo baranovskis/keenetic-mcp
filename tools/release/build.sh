@@ -6,7 +6,8 @@
 # The release workflow runs this on the tagged commit, and anyone can run it
 # on the same commit to compare. Builds are CGO-free and -trimpath, with no
 # build ID, and archive timestamps come from the commit, so two builds of one
-# commit with one Go version give the same bytes.
+# commit with one Go version give the same bytes. It needs GNU tar, coreutils
+# and Info-ZIP zip, as on Linux.
 set -eu
 
 version=${1:?usage: build.sh vX.Y.Z}
@@ -17,11 +18,14 @@ v[0-9]*.[0-9]*.[0-9]*) ;;
 	exit 2
 	;;
 esac
-# Checked again here: the name ends up in file names and in -ldflags.
-if printf '%s' "$version" | grep -q '[^0-9A-Za-z.+-]'; then
+# Checked again here, as one string (a line-by-line grep would let a newline
+# through): the name ends up in file names and in -ldflags.
+case $version in
+*[!0-9A-Za-z.+-]*)
 	echo "build.sh: version may hold only letters, digits, '.', '+' and '-'" >&2
 	exit 2
-fi
+	;;
+esac
 
 epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
 # zip stores local time, so the same epoch gives other bytes in another zone.

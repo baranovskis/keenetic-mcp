@@ -686,14 +686,18 @@ func (d Deps) saveConfig() mcp.Tool {
 				entry.Outcome = "not-saved"
 				note = "The router accepted the save, but the saved checksum has not caught up yet. Check config_state in a moment."
 			}
-			result := map[string]any{"saved": saved, "state": st, "note": note, "backup": path}
+			result := map[string]any{"saved": saved, "state": st, "backup": path}
 			if fs := st.FailSafe; fs != nil && fs.TimerRunning {
-				note = "Saved, but not for good yet. " + awaitingNote(*fs)
+				if saved {
+					note = "Saved, but not for good yet."
+				}
+				note += " " + awaitingNote(*fs)
 				if before.FailSafe != nil && before.FailSafe.TimerRunning {
 					note += " The timer was already running for an earlier save, and this save did not restart it."
 				}
-				result["awaiting_confirmation"], result["note"] = true, note
+				result["awaiting_confirmation"] = true
 			}
+			result["note"] = note
 			if err := d.recordOutcome(entry); err != nil {
 				result["audit_log"] = err.Error()
 			}
@@ -957,16 +961,16 @@ func (d Deps) enableFailSafe() mcp.Tool {
 				entry.After, entry.Outcome = st.RunningChecksum, "saved"
 				result["saved"], result["fail_safe"] = saved, st.FailSafe
 				note := fmt.Sprintf("Fail-safe mode is on with a %d-second timer, and saved.", in.Seconds)
+				if !saved {
+					entry.Outcome = "not-saved"
+					note = "On, but the save has not shown in the saved configuration yet: check config_state " +
+						"in a moment. Until it is saved, a reboot turns the mode off again."
+				}
 				if fs := st.FailSafe; fs != nil && fs.TimerRunning {
 					note += " " + awaitingNote(*fs)
 					result["awaiting_confirmation"] = true
 				}
 				result["note"] = note
-				if !saved {
-					entry.Outcome = "not-saved"
-					result["note"] = "On, but the save has not shown in the saved configuration yet: check config_state " +
-						"in a moment. Until it is saved, a reboot turns the mode off again."
-				}
 			case wasOn:
 				entry.Outcome = "on"
 				result["note"] = fmt.Sprintf("Fail-safe mode was on already; the router accepted a %d-second timer. "+
